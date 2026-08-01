@@ -481,39 +481,88 @@ async def health(session: str = Query(...)):
 @app.get("/api/health-dashboard")
 async def health_dashboard(session: str = Query(...)):
     client = _make_client(session)
-    result: dict[str, Any] = {}
+    r: dict[str, Any] = {}
+
+    async def fetch_paginated(query, data_key):
+        pages = await asyncio.to_thread(client.paginate, query, lambda c: {"cursor": c}, data_key)
+        return _nodes(pages)
+
     try:
-        conn_pages = await asyncio.to_thread(
-            client.paginate, conn_q.LIST_CONNECTORS, lambda c: {"cursor": c}, "connectors")
-        connectors = _nodes(conn_pages)
-        alive = sum(1 for c in connectors if c.get("state") == "ALIVE")
-        result["connectors"] = {"alive": alive, "dead": len(connectors) - alive, "total": len(connectors)}
-    except Exception:
-        result["connectors"] = {"alive": 0, "dead": 0, "total": 0}
-    try:
-        res_pages = await asyncio.to_thread(
-            client.paginate, res_q.LIST_RESOURCES, lambda c: {"cursor": c}, "resources")
-        resources = _nodes(res_pages)
-        net_alive: set[str] = set()
-        for c in connectors if "connectors" in dir() else []:
-            if c.get("state") == "ALIVE":
-                rn = (c.get("remoteNetwork") or {}).get("id")
-                if rn:
-                    net_alive.add(rn)
-        unreachable = sum(1 for r in resources if (r.get("remoteNetwork") or {}).get("id") not in net_alive)
-        active = sum(1 for r in resources if r.get("isActive"))
-        result["resources"] = {"total": len(resources), "active": active, "unreachable": unreachable}
-    except Exception:
-        result["resources"] = {"total": 0, "active": 0, "unreachable": 0}
-    try:
-        net_pages = await asyncio.to_thread(
-            client.paginate, net_q.LIST_NETWORKS, lambda c: {"cursor": c}, "remoteNetworks")
-        networks = _nodes(net_pages)
-        active_n = sum(1 for n in networks if n.get("isActive"))
-        result["networks"] = {"total": len(networks), "active": active_n, "inactive": len(networks) - active_n}
-    except Exception:
-        result["networks"] = {"total": 0, "active": 0, "inactive": 0}
-    return result
+        nets, conns, resources, users, groups, accts, devices, serials, policies = await asyncio.gather(
+            fetch_paginated(net_q.LIST_NETWORKS, "remoteNetworks"),
+            fetch_paginated(conn_q.LIST_CONNECTORS, "connectors"),
+            fetch_paginated(res_q.LIST_RESOURCES, "resources"),
+            fetch_paginated(usr_q.LIST_USERS, "users"),
+            fetch_paginated(grp_q.LIST_GROUPS, "groups"),
+            fetch_paginated(_LIST_ACCOUNTS_PAGINATED, "serviceAccounts"),
+            fetch_paginated(dev_q.LIST_DEVICES, "devices"),
+            fetch_paginated(dev_q.LIST_SERIAL_NUMBERS, "serialNumbers"),
+            fetch_paginated(pol_q.LIST_POLICIES, "securityPolicies"),
+        )
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+    alive_nets: set[str] = set()
+    for c in conns:
+        if c.get("state") == "ALIVE":
+            rn = (c.get("remoteNetwork") or {}).get("id")
+            if rn:
+                alive_nets.add(rn)
+
+    online_nets = sum(1 for n in nets if any(
+        c.get("state") == "ALIVE" for c in conns
+        if (c.get("remoteNetwork") or {}).get("id") == n.get("id")))
+    r["networks"] = {"total": len(nets), "online": online_nets}
+
+    alive_c = sum(1 for c in conns if c.get("state") == "ALIVE")
+    r["connectors"] = {"total": len(conns), "online": alive_c}
+
+    reachable = sum(1 for res in resources if (res.get("remoteNetwork") or {}).get("id") in alive_nets)
+    r["resources"] = {"total": len(resources), "reachable": reachable}
+
+    synced_group_ids = {g["id"] for g in groups if g.get("type") == "SYNCED"}
+    synced_users = set()
+    for g in groups:
+        if g.get("type") == "SYNCED":
+            for ue in (g.get("users") or {}).get("edges", []):
+                synced_users.add(ue.get("node", {}).get("id"))
+    r["users"] = {"total": len(users), "synced": len(synced_users), "manual": len(users) - len(synced_users)}
+
+    by_type: dict[str, int] = {}
+    for g in groups:
+        t = g.get("type", "MANUAL")
+        by_type[t] = by_type.get(t, 0) + 1
+    r["groups"] = {"total": len(groups), "synced": by_type.get("SYNCED", 0), "manual": by_type.get("MANUAL", 0)}
+
+    total_keys = 0; active_keys = 0; active_accts = 0
+    for a in accts:
+        keys = (a.get("keys") or {}).get("edges", [])
+        total_keys += len(keys)
+        acct_active = False
+        for ke in keys:
+            if ke.get("node", {}).get("status") == "ACTIVE":
+                active_keys += 1; acct_active = True
+        if acct_active:
+            active_accts += 1
+    r["service_accounts"] = {"total": len(accts), "active": active_accts, "keys": total_keys, "active_keys": active_keys}
+
+    os_counts: dict[str, int] = {}
+    for d in devices:
+        os_name = (d.get("osName") or "Other").strip()
+        for label in ("macOS", "Windows", "iOS", "Android", "Linux"):
+            if label.lower() in os_name.lower():
+                os_name = label; break
+        else:
+            os_name = "Other"
+        os_counts[os_name] = os_counts.get(os_name, 0) + 1
+    r["devices"] = {"total": len(devices), **os_counts}
+
+    matched = sum(1 for s in serials if len(s.get("matchedDevices") or []) > 0)
+    r["serial_numbers"] = {"total": len(serials), "matched": matched, "unmatched": len(serials) - matched}
+
+    r["security_policies"] = {"total": len(policies)}
+
+    return r
 
 
 @app.get("/api/search")
@@ -1244,7 +1293,13 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .table-status { font-family: var(--mono); font-size: 11px; color: var(--dim); margin-top: var(--sp-2); padding: 0 2px; }
 
 /* ── Health Dashboard ──────────────────────────────────────── */
-.health-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--sp-3); }
+.health-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); }
+@media (max-width: 640px) { .health-grid { grid-template-columns: 1fr; } }
+.health-cat { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .1em; color: var(--dim); margin-bottom: var(--sp-1); }
+.health-row { display: flex; justify-content: space-between; padding: 3px 0; font-family: var(--mono); font-size: var(--fs-sm); }
+.health-row .hr-label { color: var(--text); }
+.health-row .hr-stats { display: flex; gap: var(--sp-3); }
+.health-row .hr-stat { } .hr-good { color: var(--accent); } .hr-bad { color: var(--err); } .hr-dim { color: var(--dim); }
 .health-card { background: var(--elevated); border: 1px solid var(--border); border-radius: var(--r); padding: var(--sp-4); }
 .health-card .hc-label { font-size: 10px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim); margin-bottom: var(--sp-2); }
 .health-card .hc-stats { display: flex; gap: var(--sp-4); font-family: var(--mono); }
@@ -1423,7 +1478,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
         <span class="dot on" id="conn-dot"></span>
         <span id="tenant-lbl"></span>
         <span class="readonly-badge" id="ro-badge" style="display:none">Read-only</span>
-        <button class="hdr-btn" onclick="disconnect()" title="Switch tenant" aria-label="Switch tenant">&#8644;</button>
+        <button class="hdr-btn" onclick="disconnect()" title="Switch tenant" aria-label="Switch tenant">&#8596;</button>
       </div>
       <button class="hdr-btn" onclick="openSettings()" title="Settings" aria-label="Settings" style="display:none" id="settings-btn">&#9881;</button>
       <button class="hdr-btn" onclick="showHelp()" title="Help" aria-label="Help" id="help-btn" style="display:none">?</button>
@@ -1760,11 +1815,13 @@ async function loadEntity(key) {
   document.getElementById('search-input').value = '';
   document.getElementById('browse-error').style.display = 'none';
   const cached = S.browseCache[key] || cacheGet(key);
-  if (cached && !cached._stale) { S.browseData = cached; S.browseCache[key] = cached; showBrowseTable(cached); pushUrl(); return; }
-  if (cached) { S.browseData = cached; showBrowseTable(cached); }
-  document.getElementById('browse-content').style.display = cached ? 'block' : 'none';
+  if (cached) {
+    S.browseData = cached; S.browseCache[key] = cached; showBrowseTable(cached); pushUrl();
+    return;
+  }
+  document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-empty').style.display = 'none';
-  if (!cached) document.getElementById('browse-loading').style.display = 'block';
+  document.getElementById('browse-loading').style.display = 'block';
   const slowTimer = setTimeout(() => {
     const lbl = document.querySelector('#browse-loading .ename');
     if (lbl) lbl.textContent = 'Still loading... (large dataset)';
@@ -1775,7 +1832,7 @@ async function loadEntity(key) {
     if (!r.ok) { showBrowseError(d.error || 'Failed to load'); return; }
     S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
     cacheSet(key, d); showBrowseTable(d); pushUrl();
-  } catch (e) { if (!cached) showBrowseError(e.message); else toast(e.message); }
+  } catch (e) { showBrowseError(e.message); }
   finally { clearTimeout(slowTimer); document.getElementById('browse-loading').style.display = 'none'; }
 }
 
@@ -1882,8 +1939,9 @@ function showBrowseTable(d) {
 
   const age = d.fetchedAt ? Date.now() - d.fetchedAt : 0;
   const tsEl = document.getElementById('browse-ts');
-  if (age > getCacheTTL()) { tsEl.innerHTML = '<span style="color:var(--warn)">' + relativeTime(age) + ' (stale)</span>'; }
-  else if (age > 0) { tsEl.textContent = relativeTime(age); }
+  if (age > getCacheTTL()) {
+    tsEl.innerHTML = '<span style="color:var(--warn)">' + relativeTime(age) + ' (stale — click &#8635; to refresh)</span>';
+  } else if (age > 0) { tsEl.textContent = relativeTime(age); }
   else { tsEl.textContent = 'just now'; }
   const pill = document.querySelector('.entity-pill[data-key="' + d.entity + '"]');
   if (pill && !pill.querySelector('.badge') && !d.singleton) {
@@ -1963,8 +2021,8 @@ async function loadRelView(rv) {
   S.browseEntity = rv.key;
   document.getElementById('search-input').value = '';
   const cached = S.browseCache[rv.key] || cacheGet(rv.key);
-  if (cached && !cached._stale) { S.browseData = cached; S.browseCache[rv.key] = cached; showBrowseTable(cached); return; }
-  if (!cached) { document.getElementById('browse-content').style.display = 'none'; document.getElementById('browse-loading').style.display = 'block'; }
+  if (cached) { S.browseData = cached; S.browseCache[rv.key] = cached; showBrowseTable(cached); return; }
+  document.getElementById('browse-content').style.display = 'none'; document.getElementById('browse-loading').style.display = 'block';
   document.getElementById('browse-empty').style.display = 'none';
   try {
     const r = await fetch(rv.url + '?session=' + encodeURIComponent(S.session));
@@ -2039,7 +2097,7 @@ async function loadHealthDashboard() {
   const cached = cacheGet('_health');
   if (cached) {
     renderHealth(cached);
-    if (!cached._stale) return;
+    return;
   } else {
     document.getElementById('health-grid').innerHTML =
       ('<div class="health-card"><div class="skeleton skel-block" style="height:60px"></div></div>').repeat(4);
@@ -2054,20 +2112,37 @@ async function loadHealthDashboard() {
 }
 
 function renderHealth(d) {
+  function row(label, stats) {
+    return '<div class="health-row"><span class="hr-label">' + label + '</span><span class="hr-stats">' + stats + '</span></div>';
+  }
+  function s(val, cls) { return '<span class="hr-' + cls + '">' + val + '</span>'; }
+
   const g = document.getElementById('health-grid');
   g.innerHTML =
-    '<div class="health-card"><div class="hc-label">Connectors</div><div class="hc-stats">'
-    + '<div class="hc-stat"><div class="hc-val good">' + (d.connectors?.alive||0) + '</div><div class="hc-sub">alive</div></div>'
-    + '<div class="hc-stat"><div class="hc-val ' + (d.connectors?.dead?'bad':'neutral') + '">' + (d.connectors?.dead||0) + '</div><div class="hc-sub">dead</div></div>'
-    + '</div></div>'
-    + '<div class="health-card"><div class="hc-label">Resources</div><div class="hc-stats">'
-    + '<div class="hc-stat"><div class="hc-val good">' + (d.resources?.active||0) + '</div><div class="hc-sub">active</div></div>'
-    + '<div class="hc-stat"><div class="hc-val ' + (d.resources?.unreachable?'bad':'neutral') + '">' + (d.resources?.unreachable||0) + '</div><div class="hc-sub">unreachable</div></div>'
-    + '</div></div>'
-    + '<div class="health-card"><div class="hc-label">Networks</div><div class="hc-stats">'
-    + '<div class="hc-stat"><div class="hc-val good">' + (d.networks?.active||0) + '</div><div class="hc-sub">active</div></div>'
-    + '<div class="hc-stat"><div class="hc-val ' + (d.networks?.inactive?'bad':'neutral') + '">' + (d.networks?.inactive||0) + '</div><div class="hc-sub">inactive</div></div>'
-    + '</div></div>';
+    '<div class="health-card"><div class="health-cat">Network</div>'
+    + row('Networks', s(d.networks?.total||0, 'dim') + ' total, ' + s(d.networks?.online||0, 'good') + ' online')
+    + row('Connectors', s(d.connectors?.total||0, 'dim') + ' total, ' + s(d.connectors?.online||0, 'good') + ' online')
+    + row('Resources', s(d.resources?.total||0, 'dim') + ' total, ' + s(d.resources?.reachable||0, 'good') + ' reachable')
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Team</div>'
+    + row('Users', s(d.users?.total||0, 'dim') + ' total, ' + s(d.users?.synced||0, 'good') + ' synced, ' + s(d.users?.manual||0, 'dim') + ' manual')
+    + row('Groups', s(d.groups?.total||0, 'dim') + ' total, ' + s(d.groups?.synced||0, 'good') + ' synced, ' + s(d.groups?.manual||0, 'dim') + ' manual')
+    + row('Svc Accounts', s(d.service_accounts?.total||0, 'dim') + ' total, ' + s(d.service_accounts?.active||0, 'good') + ' active, '
+      + s(d.service_accounts?.keys||0, 'dim') + ' keys, ' + s(d.service_accounts?.active_keys||0, 'good') + ' active')
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Devices</div>'
+    + row('Devices', s(d.devices?.total||0, 'dim') + ' total'
+      + (d.devices?.macOS ? ', ' + s(d.devices.macOS, 'dim') + ' macOS' : '')
+      + (d.devices?.Windows ? ', ' + s(d.devices.Windows, 'dim') + ' Win' : '')
+      + (d.devices?.iOS ? ', ' + s(d.devices.iOS, 'dim') + ' iOS' : '')
+      + (d.devices?.Android ? ', ' + s(d.devices.Android, 'dim') + ' Android' : '')
+      + (d.devices?.Linux ? ', ' + s(d.devices.Linux, 'dim') + ' Linux' : ''))
+    + row('Serials', s(d.serial_numbers?.total||0, 'dim') + ' total, ' + s(d.serial_numbers?.matched||0, 'good') + ' matched, '
+      + s(d.serial_numbers?.unmatched||0, d.serial_numbers?.unmatched ? 'bad' : 'dim') + ' unmatched')
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Policies</div>'
+    + row('Security Policies', s(d.security_policies?.total||0, 'dim') + ' total')
+    + '</div>';
   document.getElementById('health-panel').style.display = 'block';
 }
 
@@ -2304,9 +2379,18 @@ function dlBlob(content, type, suffix) {
 
 /* ── Full Export (modal) ───────────────────────────────────── */
 function openExportModal() {
-  let body = '<div id="exp-list">';
+  let body = '<div style="font-size:var(--fs-sm);color:var(--dim);margin-bottom:var(--sp-3)">Data will be fetched fresh from the API for export.</div>';
+  body += '<div id="exp-list">';
   S.caps.exportable.forEach(e => {
-    body += '<div class="erow" data-e="' + e.key + '"><span class="eicon p">&#9675;</span><span class="ename">' + esc(e.label) + '</span><span class="ecount">&mdash;</span></div>';
+    const cached = cacheGet(e.key);
+    let cacheInfo = '';
+    if (cached) {
+      const age = Date.now() - cached.fetchedAt;
+      const stale = age > getCacheTTL();
+      cacheInfo = '<span style="font-size:10px;color:' + (stale ? 'var(--warn)' : 'var(--dim)') + ';margin-left:8px">'
+        + (cached.count || '?') + ' items, ' + relativeTime(age) + (stale ? ' (stale)' : '') + '</span>';
+    }
+    body += '<div class="erow" data-e="' + e.key + '"><span class="eicon p">&#9675;</span><span class="ename">' + esc(e.label) + cacheInfo + '</span><span class="ecount">&mdash;</span></div>';
   });
   body += '</div><div id="exp-done" style="display:none"></div>';
   openModal('Export Entire Tenant', body, [
