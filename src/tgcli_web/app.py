@@ -506,24 +506,13 @@ async def health_dashboard(session: str = Query(...)):
     except Exception:
         result["resources"] = {"total": 0, "active": 0, "unreachable": 0}
     try:
-        usr_pages = await asyncio.to_thread(
-            client.paginate, usr_q.LIST_USERS, lambda c: {"cursor": c}, "users")
-        users = _nodes(usr_pages)
-        active_u = sum(1 for u in users if u.get("state") != "DISABLED")
-        result["users"] = {"active": active_u, "disabled": len(users) - active_u, "total": len(users)}
+        net_pages = await asyncio.to_thread(
+            client.paginate, net_q.LIST_NETWORKS, lambda c: {"cursor": c}, "remoteNetworks")
+        networks = _nodes(net_pages)
+        active_n = sum(1 for n in networks if n.get("isActive"))
+        result["networks"] = {"total": len(networks), "active": active_n, "inactive": len(networks) - active_n}
     except Exception:
-        result["users"] = {"active": 0, "disabled": 0, "total": 0}
-    try:
-        grp_pages = await asyncio.to_thread(
-            client.paginate, grp_q.LIST_GROUPS, lambda c: {"cursor": c}, "groups")
-        groups = _nodes(grp_pages)
-        by_type: dict[str, int] = {}
-        for g in groups:
-            t = g.get("type", "MANUAL")
-            by_type[t] = by_type.get(t, 0) + 1
-        result["groups"] = {**by_type, "total": len(groups)}
-    except Exception:
-        result["groups"] = {"total": 0}
+        result["networks"] = {"total": 0, "active": 0, "inactive": 0}
     return result
 
 
@@ -1204,7 +1193,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .conn-sep { text-align: center; color: var(--dim); font-size: 11px; margin: var(--sp-3) 0; text-transform: uppercase; letter-spacing: .1em; }
 .conn-form { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
 .conn-form input, .conn-form select { flex: 1; min-width: 140px; background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: var(--r); font-family: var(--mono); font-size: var(--fs-md); transition: border-color .2s; }
-.conn-form select { padding-right: 28px; }
+.conn-form select { padding-right: 36px; appearance: none; -webkit-appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%236b7fa0' fill='none' stroke-width='1.5'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; }
 .conn-form input:focus { border-color: var(--accent); outline: 2px solid transparent; }
 .conn-form input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
@@ -1301,7 +1290,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 /* ── Sortable Columns ─────────────────────────────────────── */
 .data-table th.sortable { cursor: pointer; user-select: none; }
 .data-table th.sortable:hover { color: var(--text); }
-.data-table th .sort-arrow { font-size: 10px; margin-left: 4px; opacity: .4; }
+.data-table th .sort-arrow { font-size: 11px; margin-left: 4px; opacity: .5; display: inline-block; }
 .data-table th.sort-asc .sort-arrow, .data-table th.sort-desc .sort-arrow { opacity: 1; color: var(--accent); }
 
 /* ── Bulk Actions Bar ─────────────────────────────────────── */
@@ -1481,6 +1470,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
       <div class="table-status" id="browse-status"></div>
     </div>
     <div id="browse-loading" class="panel" style="display:none">
+      <div class="erow" style="margin-bottom:var(--sp-2)"><span class="eicon a" style="color:var(--accent)">&#9673;</span><span class="ename" style="color:var(--dim)">Fetching data...</span></div>
       <div class="skel-row"><div class="skeleton skel-block" style="width:25%"></div><div class="skeleton skel-block" style="width:15%"></div><div class="skeleton skel-block" style="width:30%"></div><div class="skeleton skel-block" style="width:20%"></div></div>
       <div class="skel-row"><div class="skeleton skel-block" style="width:20%"></div><div class="skeleton skel-block" style="width:18%"></div><div class="skeleton skel-block" style="width:28%"></div><div class="skeleton skel-block" style="width:22%"></div></div>
       <div class="skel-row"><div class="skeleton skel-block" style="width:22%"></div><div class="skeleton skel-block" style="width:16%"></div><div class="skeleton skel-block" style="width:32%"></div><div class="skeleton skel-block" style="width:18%"></div></div>
@@ -1775,6 +1765,10 @@ async function loadEntity(key) {
   document.getElementById('browse-content').style.display = cached ? 'block' : 'none';
   document.getElementById('browse-empty').style.display = 'none';
   if (!cached) document.getElementById('browse-loading').style.display = 'block';
+  const slowTimer = setTimeout(() => {
+    const lbl = document.querySelector('#browse-loading .ename');
+    if (lbl) lbl.textContent = 'Still loading... (large dataset)';
+  }, 3000);
   try {
     const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
     const d = await r.json();
@@ -1782,7 +1776,7 @@ async function loadEntity(key) {
     S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
     cacheSet(key, d); showBrowseTable(d); pushUrl();
   } catch (e) { if (!cached) showBrowseError(e.message); else toast(e.message); }
-  finally { document.getElementById('browse-loading').style.display = 'none'; }
+  finally { clearTimeout(slowTimer); document.getElementById('browse-loading').style.display = 'none'; }
 }
 
 function cleanError(msg) {
@@ -1902,7 +1896,10 @@ function renderPagedTable(d) {
   const start = S.browsePage * S.pageSize;
   const pageRows = d.rows.slice(start, start + S.pageSize);
   let h = '<thead><tr>';
-  d.columns.forEach(c => { h += '<th class="sortable" data-col="' + c.key + '">' + esc(c.label) + '<span class="sort-arrow">&#9650;</span></th>'; });
+  d.columns.forEach(c => {
+    const arrow = S.sortCol === c.key ? (S.sortAsc ? '&#9650;' : '&#9660;') : '&#8597;';
+    h += '<th class="sortable" data-col="' + c.key + '">' + esc(c.label) + '<span class="sort-arrow">' + arrow + '</span></th>';
+  });
   h += '</tr></thead><tbody>';
   pageRows.forEach((row, i) => {
     h += '<tr data-idx="' + (start + i) + '" style="cursor:pointer">'; d.columns.forEach(c => { h += '<td>' + renderCell(row[c.key]) + '</td>'; }); h += '</tr>';
@@ -2067,13 +2064,9 @@ function renderHealth(d) {
     + '<div class="hc-stat"><div class="hc-val good">' + (d.resources?.active||0) + '</div><div class="hc-sub">active</div></div>'
     + '<div class="hc-stat"><div class="hc-val ' + (d.resources?.unreachable?'bad':'neutral') + '">' + (d.resources?.unreachable||0) + '</div><div class="hc-sub">unreachable</div></div>'
     + '</div></div>'
-    + '<div class="health-card"><div class="hc-label">Users</div><div class="hc-stats">'
-    + '<div class="hc-stat"><div class="hc-val good">' + (d.users?.active||0) + '</div><div class="hc-sub">active</div></div>'
-    + '<div class="hc-stat"><div class="hc-val neutral">' + (d.users?.disabled||0) + '</div><div class="hc-sub">disabled</div></div>'
-    + '</div></div>'
-    + '<div class="health-card"><div class="hc-label">Groups</div><div class="hc-stats">'
-    + '<div class="hc-stat"><div class="hc-val good">' + (d.groups?.MANUAL||0) + '</div><div class="hc-sub">manual</div></div>'
-    + '<div class="hc-stat"><div class="hc-val neutral">' + (d.groups?.SYNCED||0) + '</div><div class="hc-sub">synced</div></div>'
+    + '<div class="health-card"><div class="hc-label">Networks</div><div class="hc-stats">'
+    + '<div class="hc-stat"><div class="hc-val good">' + (d.networks?.active||0) + '</div><div class="hc-sub">active</div></div>'
+    + '<div class="hc-stat"><div class="hc-val ' + (d.networks?.inactive?'bad':'neutral') + '">' + (d.networks?.inactive||0) + '</div><div class="hc-sub">inactive</div></div>'
     + '</div></div>';
   document.getElementById('health-panel').style.display = 'block';
 }
