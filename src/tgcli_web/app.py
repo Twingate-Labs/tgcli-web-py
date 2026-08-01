@@ -1822,10 +1822,16 @@ async function loadEntity(key) {
   document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-empty').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'block';
-  const slowTimer = setTimeout(() => {
+  const loadStart = Date.now();
+  const loadTimer = setInterval(() => {
+    const elapsed = Math.round((Date.now() - loadStart) / 1000);
     const lbl = document.querySelector('#browse-loading .ename');
-    if (lbl) lbl.textContent = 'Still loading... (large dataset)';
-  }, 3000);
+    if (lbl) {
+      if (elapsed < 5) lbl.textContent = 'Fetching data...';
+      else if (elapsed < 15) lbl.textContent = 'Fetching data... ' + elapsed + 's (loading pages)';
+      else lbl.textContent = 'Fetching data... ' + elapsed + 's (large dataset — this may take a minute)';
+    }
+  }, 1000);
   try {
     const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
     const d = await r.json();
@@ -1833,7 +1839,7 @@ async function loadEntity(key) {
     S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
     cacheSet(key, d); showBrowseTable(d); pushUrl();
   } catch (e) { showBrowseError(e.message); }
-  finally { clearTimeout(slowTimer); document.getElementById('browse-loading').style.display = 'none'; }
+  finally { clearInterval(loadTimer); document.getElementById('browse-loading').style.display = 'none'; }
 }
 
 function cleanError(msg) {
