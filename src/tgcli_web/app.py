@@ -1572,7 +1572,6 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
       <div class="table-status" id="browse-status"></div>
     </div>
     <div id="browse-loading" class="panel" style="display:none">
-      <div class="erow" style="margin-bottom:var(--sp-2)"><span class="eicon a" style="color:var(--accent)">&#9673;</span><span class="ename" style="color:var(--dim)">Fetching data...</span></div>
       <div class="skel-row"><div class="skeleton skel-block" style="width:25%"></div><div class="skeleton skel-block" style="width:15%"></div><div class="skeleton skel-block" style="width:30%"></div><div class="skeleton skel-block" style="width:20%"></div></div>
       <div class="skel-row"><div class="skeleton skel-block" style="width:20%"></div><div class="skeleton skel-block" style="width:18%"></div><div class="skeleton skel-block" style="width:28%"></div><div class="skeleton skel-block" style="width:22%"></div></div>
       <div class="skel-row"><div class="skeleton skel-block" style="width:22%"></div><div class="skeleton skel-block" style="width:16%"></div><div class="skeleton skel-block" style="width:32%"></div><div class="skeleton skel-block" style="width:18%"></div></div>
@@ -1892,13 +1891,13 @@ async function loadEntity(key) {
     const d = JSON.parse(e.data);
     if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
-      const cachedTotal = cacheGet(key)?.count || cacheGet('_health')?.[ ENTITY_TO_HEALTH[key] ]?.total;
+      const pill = document.querySelector('.entity-pill[data-key="' + key + '"] .badge');
+      const pillCount = pill ? parseInt(pill.textContent) : 0;
+      const cachedTotal = pillCount || cacheGet(key)?.count || cacheGet('_health')?.[ ENTITY_TO_HEALTH?.[key] ]?.total || 0;
       const totalStr = cachedTotal ? ' of ~' + cachedTotal : '';
       const pct = cachedTotal ? ' (' + Math.round(d.items / cachedTotal * 100) + '%)' : '';
       const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + d.items + totalStr + ' items loaded' + pct;
       updateBanner(msg);
-      const lbl2 = document.querySelector('#browse-loading .ename');
-      if (lbl2) lbl2.innerHTML = msg;
     } else if (d.type === 'complete') {
       es.close();
       document.getElementById('browse-loading').style.display = 'none';
@@ -2033,7 +2032,10 @@ function showBrowseTable(d) {
     if (!badge) { badge = document.createElement('span'); badge.className = 'badge'; pill.appendChild(badge); }
     badge.textContent = d.count; badge.style.opacity = '1';
   }
-  if (d.entity && d.count) updateHealthFromBrowse(d.entity, d.count);
+  if (d.entity && d.count) {
+    updateHealthFromBrowse(d.entity, d.count);
+    tryAutoPopulateHealth();
+  }
 }
 
 function renderPagedTable(d) {
@@ -2151,6 +2153,14 @@ function updateHealthFromBrowse(entityKey, count) {
       }
       break;
     }
+  }
+}
+
+function tryAutoPopulateHealth() {
+  const built = buildHealthFromBrowseCache();
+  if (built) {
+    const filled = Object.values(built).filter(v => v.total > 0).length;
+    if (filled >= 3) { renderHealth(built); updatePillsFromHealth(built); }
   }
 }
 
