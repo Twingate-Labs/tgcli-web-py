@@ -629,12 +629,22 @@ async def get_versions():
     return versions
 
 
+@app.post("/api/restart")
+async def restart_server():
+    import os, signal
+    async def _restart():
+        await asyncio.sleep(1)
+        os.kill(os.getpid(), signal.SIGTERM)
+    asyncio.create_task(_restart())
+    return {"ok": True, "message": "Server restarting..."}
+
+
 _request_config: dict[str, dict[str, int]] = {}
 
 
 @app.get("/api/config")
 async def get_config(session: str = Query("")):
-    defaults = {"max_retries": 3, "throttle_wait": 60, "timeout": 30}
+    defaults = {"max_retries": 3, "throttle_wait": 60, "timeout": 30, "reads_per_min": 60, "writes_per_min": 20}
     return {**defaults, **_request_config.get(session, {})}
 
 
@@ -642,7 +652,7 @@ async def get_config(session: str = Query("")):
 async def set_config(body: dict):
     session = body.get("session", "")
     cfg = {}
-    for key in ("max_retries", "throttle_wait", "timeout"):
+    for key in ("max_retries", "throttle_wait", "timeout", "reads_per_min", "writes_per_min"):
         if key in body and isinstance(body[key], int):
             cfg[key] = body[key]
     _request_config[session] = cfg
@@ -1139,7 +1149,8 @@ header { border-bottom: 1px solid var(--border); padding: 12px 0; background: va
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); transition: background .3s, box-shadow .3s; }
 .dot.on { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
 .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
-.hdr-btn { background: none; border: 1px solid var(--border); color: var(--dim); width: 28px; height: 28px; border-radius: 4px; cursor: pointer; font-size: 14px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; }
+.hdr-btn { background: none; border: 1px solid var(--border); color: var(--dim); min-width: 34px; height: 34px; border-radius: 6px; cursor: pointer; font-size: 13px; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 0 8px; transition: border-color .2s, color .2s; }
+.hdr-btn .btn-label { font-size: 9px; text-transform: uppercase; letter-spacing: .04em; }
 .hdr-btn:hover { border-color: var(--border2); color: var(--text); }
 .hdr-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .btn-disc { background: none; border: 1px solid var(--border); color: var(--dim); padding: 3px 8px; border-radius: 3px; font-size: 10px; cursor: pointer; font-family: var(--sans); transition: border-color .2s, color .2s; letter-spacing: .04em; text-transform: uppercase; }
@@ -1389,7 +1400,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 
 <header>
   <div class="hdr">
-    <div class="logo"><span class="logo-mark">TG</span><span class="logo-text">Console</span></div>
+    <div class="logo" onclick="goHome()" style="cursor:pointer" title="Home"><span class="logo-mark">TG</span><span class="logo-text">tgcli-web-py</span></div>
     <div class="hdr-right">
       <div class="global-search" id="global-search" style="display:none">
         <input class="global-search-input" id="gs-input" placeholder="Search all..." aria-label="Search all entities" oninput="debounceGlobalSearch(this.value)">
@@ -1403,7 +1414,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
       </div>
       <button class="hdr-btn" onclick="openSettings()" title="Settings" aria-label="Settings" style="display:none" id="settings-btn">&#9881;</button>
       <button class="hdr-btn" onclick="showHelp()" title="Help" aria-label="Help" id="help-btn" style="display:none">?</button>
-      <button class="hdr-btn" id="theme-btn" onclick="cycleTheme()" title="Toggle theme" aria-label="Toggle theme">&#9681;</button>
+      <button class="hdr-btn" id="theme-btn" onclick="cycleTheme()" title="Toggle theme" aria-label="Toggle theme">&#9789; Dark</button>
     </div>
   </div>
 </header>
@@ -1423,6 +1434,10 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
   <!-- Main content (hidden until connected) -->
   <div id="main-content" style="display:none">
     <div class="panel" id="health-panel" style="display:none"><div class="health-grid" id="health-grid"></div></div>
+    <div class="bulk-bar">
+      <button class="btn btn-p" onclick="openExportModal()">Export All to ZIP</button>
+      <button class="btn btn-s" id="import-btn" onclick="openImportModal()">Import from ZIP</button>
+    </div>
     <div class="panel"><div class="entity-picker" id="entity-picker"></div></div>
 
     <div id="browse-content" style="display:none">
@@ -1450,10 +1465,6 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
       <button class="btn btn-s" onclick="refreshEntity()">Retry</button>
     </div>
 
-    <div class="bulk-bar">
-      <button class="btn btn-p" onclick="openExportModal()">Export All to ZIP</button>
-      <button class="btn btn-s" id="import-btn" onclick="openImportModal()">Import from ZIP</button>
-    </div>
   </div>
 </main>
 
@@ -1482,7 +1493,7 @@ const S = {
   session: null, tenant: null, connected: false,
   caps: null, expId: null, impFid: null, impManifest: null, impDiff: null,
   browseEntity: null, browseData: null, browseCache: {}, browseRaw: {},
-  heartbeatId: null, sortCol: null, sortAsc: true, readOnly: false,
+  heartbeatId: null, sortCol: null, sortAsc: true, readOnly: false, browsePage: 0, pageSize: 50,
   auditLog: []
 };
 
@@ -1507,7 +1518,7 @@ function esc(s) { const d = document.createElement('div'); d.textContent = s; re
 
 /* ── Theme ─────────────────────────────────────────────────── */
 const THEMES = ['dark', 'light', 'accessible'];
-const THEME_ICONS = { dark: '\\u25d1', light: '\\u2600', accessible: '\\u2b24' };
+const THEME_LABELS = { dark: '&#9789; Dark', light: '&#9788; Light', accessible: '&#9854; A11y' };
 function initTheme() {
   const saved = localStorage.getItem('tg-theme');
   if (saved && THEMES.includes(saved)) applyTheme(saved);
@@ -1516,7 +1527,7 @@ function initTheme() {
 function applyTheme(t) {
   if (t === 'dark') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
-  document.getElementById('theme-btn').innerHTML = THEME_ICONS[t] || THEME_ICONS.dark;
+  document.getElementById('theme-btn').innerHTML = THEME_LABELS[t] || THEME_LABELS.dark;
   localStorage.setItem('tg-theme', t);
 }
 function cycleTheme() {
@@ -1551,7 +1562,8 @@ async function loadSessions() {
       pill.dataset.name = s.name;
       pill.dataset.tenant = s.tenant;
       pill.title = 'Click to connect to ' + s.tenant;
-      pill.innerHTML = esc(s.name) + ' <span class="tenant">' + esc(s.tenant) + '</span><span class="x">&times;</span>';
+      const showTenant = s.name.toLowerCase() !== s.tenant.toLowerCase();
+      pill.innerHTML = esc(s.name) + (showTenant ? ' <span class="tenant">' + esc(s.tenant) + '</span>' : '') + '<span class="x">&times;</span>';
       pill.addEventListener('click', () => connSession(s.name, s.tenant));
       pill.querySelector('.x').addEventListener('click', e => { e.stopPropagation(); delSession(s.name); });
       container.appendChild(pill);
@@ -1622,7 +1634,6 @@ function setConnected(c) {
     loadHealthDashboard();
     document.getElementById('help-btn').style.display = 'flex';
     setTimeout(applyDeepLink, 200);
-    if (!localStorage.getItem('tg-help-seen')) { localStorage.setItem('tg-help-seen', '1'); setTimeout(showHelp, 500); }
   } else {
     document.getElementById('help-btn').style.display = 'none';
     if (S.heartbeatId) clearInterval(S.heartbeatId);
@@ -1635,6 +1646,8 @@ function disconnect() {
   document.getElementById('entity-picker').innerHTML = '';
   setConnected(false);
 }
+
+function goHome() { if (S.connected) disconnect(); }
 
 async function heartbeat() {
   if (!S.session) return;
@@ -1706,7 +1719,22 @@ async function loadEntity(key) {
   finally { document.getElementById('browse-loading').style.display = 'none'; }
 }
 
+function cleanError(msg) {
+  try {
+    const m = msg.match(/\{"errors":\[\{"message":"([^"]+)"/);
+    if (m) return m[1];
+    if (msg.startsWith('HTTP ')) {
+      const code = msg.match(/HTTP (\d+)/)?.[1];
+      if (code === '401') return 'Authentication failed — check your API key';
+      if (code === '400') return 'Request rejected by the API — this feature may require a configuration update';
+      if (code === '429') return 'Rate limited — too many requests. Wait and try again';
+    }
+  } catch(e) {}
+  return msg;
+}
+
 function showBrowseError(msg) {
+  msg = cleanError(msg);
   setActivity('error');
   document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'none';
@@ -1750,17 +1778,8 @@ function showBrowseTable(d) {
     tbl.innerHTML = h;
     updateStatusLine(1, 1, d.label);
   } else {
-    S.sortCol = null; S.sortAsc = true;
-    let h = '<thead><tr>';
-    d.columns.forEach(c => { h += '<th class="sortable" data-col="' + c.key + '">' + esc(c.label) + '<span class="sort-arrow">&#9650;</span></th>'; });
-    h += '</tr></thead><tbody>';
-    d.rows.forEach((row, idx) => {
-      h += '<tr data-idx="' + idx + '" style="cursor:pointer">'; d.columns.forEach(c => { h += '<td>' + renderCell(row[c.key]) + '</td>'; }); h += '</tr>';
-    });
-    h += '</tbody>'; tbl.innerHTML = h;
-    tbl.querySelectorAll('th.sortable').forEach(th => th.addEventListener('click', () => sortTable(th.dataset.col)));
-    tbl.querySelectorAll('tbody tr').forEach(tr => tr.addEventListener('click', () => openDetail(parseInt(tr.dataset.idx))));
-    updateStatusLine(d.count, d.count, d.label);
+    S.sortCol = null; S.sortAsc = true; S.browsePage = 0;
+    renderPagedTable(d);
   }
 
   document.getElementById('browse-ts').textContent = 'fetched ' + new Date().toLocaleTimeString();
@@ -1769,6 +1788,35 @@ function showBrowseTable(d) {
     const b = document.createElement('span'); b.className = 'badge'; b.textContent = d.count; pill.appendChild(b);
   }
 }
+
+function renderPagedTable(d) {
+  const tbl = document.getElementById('browse-table');
+  const start = S.browsePage * S.pageSize;
+  const pageRows = d.rows.slice(start, start + S.pageSize);
+  let h = '<thead><tr>';
+  d.columns.forEach(c => { h += '<th class="sortable" data-col="' + c.key + '">' + esc(c.label) + '<span class="sort-arrow">&#9650;</span></th>'; });
+  h += '</tr></thead><tbody>';
+  pageRows.forEach((row, i) => {
+    h += '<tr data-idx="' + (start + i) + '" style="cursor:pointer">'; d.columns.forEach(c => { h += '<td>' + renderCell(row[c.key]) + '</td>'; }); h += '</tr>';
+  });
+  h += '</tbody>'; tbl.innerHTML = h;
+  tbl.querySelectorAll('th.sortable').forEach(th => th.addEventListener('click', () => sortTable(th.dataset.col)));
+  tbl.querySelectorAll('tbody tr').forEach(tr => tr.addEventListener('click', () => openDetail(parseInt(tr.dataset.idx))));
+  const totalPages = Math.ceil(d.rows.length / S.pageSize);
+  const end = Math.min(start + S.pageSize, d.rows.length);
+  let status = 'Showing ' + (start + 1) + '-' + end + ' of ' + d.rows.length + ' ' + d.label.toLowerCase();
+  if (totalPages > 1) {
+    status += '  ';
+    const el = document.getElementById('browse-status');
+    el.innerHTML = esc(status)
+      + (S.browsePage > 0 ? '<button class="btn btn-s btn-xs" style="margin-left:8px" onclick="browsePrev()">Prev</button>' : '')
+      + (S.browsePage < totalPages - 1 ? '<button class="btn btn-s btn-xs" style="margin-left:4px" onclick="browseNext()">Next</button>' : '');
+  } else {
+    document.getElementById('browse-status').textContent = status;
+  }
+}
+function browsePrev() { if (S.browsePage > 0) { S.browsePage--; renderPagedTable(S.browseData); } }
+function browseNext() { const tp = Math.ceil(S.browseData.rows.length / S.pageSize); if (S.browsePage < tp - 1) { S.browsePage++; renderPagedTable(S.browseData); } }
 
 function renderCell(v) {
   if (v === null || v === undefined) return '<span style="color:var(--dim)">&mdash;</span>';
@@ -2020,17 +2068,18 @@ async function openSettings() {
     fetch('/api/versions').then(r => r.json()).catch(() => ({}))
   ]);
   openModal('Settings', ''
-    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Twingate API Limits</div>'
-    + '<div style="font-family:var(--mono);font-size:12px;margin-bottom:var(--sp-4);padding:var(--sp-2) var(--sp-3);background:var(--elevated);border-radius:4px;display:flex;gap:var(--sp-5)">'
-    + '<span><span style="color:var(--accent)">60</span> reads/min</span>'
-    + '<span><span style="color:var(--warn)">20</span> writes/min</span>'
-    + '<span style="color:var(--dim);font-size:11px">(may vary by account)</span></div>'
+    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">API Rate Limits <span style="text-transform:none;letter-spacing:0">(adjust if your account has custom limits)</span></div>'
+    + '<div class="settings-grid">'
+    + '<div class="settings-field"><label>Reads / min</label><input type="number" id="cfg-reads" value="' + (cfg.reads_per_min||60) + '" min="1" max="1000"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 60. Twingate may grant higher limits.</div></div>'
+    + '<div class="settings-field"><label>Writes / min</label><input type="number" id="cfg-writes" value="' + (cfg.writes_per_min||20) + '" min="1" max="1000"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 20. Applies to import/create operations.</div></div>'
+    + '</div>'
+    + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Retry Settings</div>'
     + '<div class="settings-grid">'
     + '<div class="settings-field"><label>Max retries</label><input type="number" id="cfg-retries" value="' + (cfg.max_retries||3) + '" min="0" max="10"><div style="font-size:10px;color:var(--dim);margin-top:2px">Retries on rate-limited (429) responses</div></div>'
     + '<div class="settings-field"><label>Throttle wait (s)</label><input type="number" id="cfg-throttle" value="' + (cfg.throttle_wait||60) + '" min="1" max="300"><div style="font-size:10px;color:var(--dim);margin-top:2px">Seconds to wait between retries</div></div>'
     + '<div class="settings-field"><label>Timeout (s)</label><input type="number" id="cfg-timeout" value="' + (cfg.timeout||30) + '" min="5" max="120"><div style="font-size:10px;color:var(--dim);margin-top:2px">Max wait per API request</div></div>'
-    + '</div>'
+    + '</div></div>'
     + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Safety</div>'
     + '<label style="cursor:pointer;font-size:13px;color:var(--text);display:flex;align-items:center;gap:var(--sp-2)">'
@@ -2040,29 +2089,66 @@ async function openSettings() {
     + '<div style="font-family:var(--mono);font-size:12px;display:flex;gap:var(--sp-4);margin-bottom:var(--sp-3)">'
     + '<span>tgcli: <span style="color:var(--accent)">' + esc(ver.tgcli || '?') + '</span></span>'
     + '<span>tgcli-web-py: <span style="color:var(--accent)">' + esc(ver['tgcli-web-py'] || '?') + '</span></span></div>'
-    + '<button class="btn btn-s btn-xs" id="update-btn" onclick="runUpdate()">Check for Updates</button>'
-    + '<span id="update-status" style="font-size:11px;color:var(--dim);margin-left:var(--sp-2)"></span></div>', [
+    + '<div style="display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap">'
+    + '<button class="btn btn-s btn-xs" id="update-check-btn" onclick="checkUpdates()">Check for Updates</button>'
+    + '<button class="btn btn-s btn-xs" id="update-run-btn" onclick="runUpdate()" style="display:none">Update Now</button>'
+    + '<button class="btn btn-s btn-xs" id="restart-btn" onclick="restartServer()" style="display:none">Restart Server</button>'
+    + '<span id="update-status" style="font-size:11px;color:var(--dim)"></span></div></div>', [
     { label: 'Cancel', cls: 'btn-s', action: closeModal },
     { label: 'Save', cls: 'btn-p', action: saveSettings }
   ]);
 }
 
-async function runUpdate() {
-  const btn = document.getElementById('update-btn');
+async function checkUpdates() {
   const status = document.getElementById('update-status');
-  btn.disabled = true; btn.textContent = 'Updating...';
-  status.textContent = '';
+  status.textContent = 'Checking...'; status.style.color = 'var(--dim)';
+  try {
+    const ver = await fetch('/api/versions').then(r => r.json());
+    const pypi = await Promise.all([
+      fetch('https://pypi.org/pypi/tgcli/json').then(r => r.json()).catch(() => null),
+      fetch('https://pypi.org/pypi/tgcli-web-py/json').then(r => r.json()).catch(() => null)
+    ]);
+    const latest1 = pypi[0]?.info?.version || '?';
+    const latest2 = pypi[1]?.info?.version || '?';
+    const upToDate = ver.tgcli === latest1 && ver['tgcli-web-py'] === latest2;
+    if (upToDate) {
+      status.textContent = 'All packages up to date'; status.style.color = 'var(--accent)';
+    } else {
+      status.innerHTML = 'Updates available: tgcli ' + esc(ver.tgcli) + ' → ' + esc(latest1) + ', tgcli-web-py ' + esc(ver['tgcli-web-py']) + ' → ' + esc(latest2);
+      status.style.color = 'var(--warn)';
+      document.getElementById('update-run-btn').style.display = 'inline-block';
+    }
+  } catch (e) { status.textContent = 'Failed to check: ' + e.message; status.style.color = 'var(--err)'; }
+}
+
+async function runUpdate() {
+  const status = document.getElementById('update-status');
+  document.getElementById('update-run-btn').disabled = true;
+  status.textContent = 'Updating...'; status.style.color = 'var(--dim)';
   try {
     const r = await fetch('/api/update', { method: 'POST' });
     const d = await r.json();
-    if (d.ok) { status.textContent = 'Updated successfully. Restart server to apply.'; status.style.color = 'var(--accent)'; }
-    else { status.textContent = d.error || 'Update failed'; status.style.color = 'var(--err)'; }
+    if (d.ok) {
+      status.textContent = 'Updated. Restart to apply.'; status.style.color = 'var(--accent)';
+      document.getElementById('restart-btn').style.display = 'inline-block';
+    } else { status.textContent = d.error || 'Update failed'; status.style.color = 'var(--err)'; }
   } catch (e) { status.textContent = e.message; status.style.color = 'var(--err)'; }
-  finally { btn.disabled = false; btn.textContent = 'Check for Updates'; }
+}
+
+async function restartServer() {
+  document.getElementById('restart-btn').disabled = true;
+  document.getElementById('update-status').textContent = 'Restarting...';
+  try { await fetch('/api/restart', { method: 'POST' }); } catch(e) {}
+  setTimeout(() => { document.getElementById('update-status').textContent = 'Reconnecting...'; }, 2000);
+  const check = setInterval(async () => {
+    try { const r = await fetch('/'); if (r.ok) { clearInterval(check); location.reload(); } } catch(e) {}
+  }, 3000);
 }
 function saveSettings() {
   const cfg = {
     session: S.session || '',
+    reads_per_min: parseInt(document.getElementById('cfg-reads').value) || 60,
+    writes_per_min: parseInt(document.getElementById('cfg-writes').value) || 20,
     max_retries: parseInt(document.getElementById('cfg-retries').value) || 3,
     throttle_wait: parseInt(document.getElementById('cfg-throttle').value) || 60,
     timeout: parseInt(document.getElementById('cfg-timeout').value) || 30
