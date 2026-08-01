@@ -54,6 +54,7 @@ class EntityDef:
     importable: bool = False
     import_order: int = 99
     reason: str = ""
+    singleton: bool = False
 
 
 # The upstream LIST_ACCOUNTS query hardcodes after:null so it can't paginate.
@@ -80,7 +81,7 @@ EXPORT_REGISTRY: list[EntityDef] = [
     EntityDef("security_policies","Security Policies",  pol_q.LIST_POLICIES,      "securityPolicies", reason="Read-only API"),
     EntityDef("devices",          "Devices",            dev_q.LIST_DEVICES,       "devices",          reason="Devices self-register"),
     EntityDef("serial_numbers",   "Serial Numbers",     dev_q.LIST_SERIAL_NUMBERS,"serialNumbers",    reason="Managed via device trust"),
-    EntityDef("dns_security",     "DNS Security",       dns_q.SHOW_DNS_PROFILE,   "",  paginated=False, reason="Separate config flow"),
+    EntityDef("dns_security",     "DNS Security",       dns_q.SHOW_DNS_PROFILE,   "dnsFilteringProfile",  paginated=False, singleton=True, reason="Separate config flow"),
 ]
 
 ENTITY_MAP = {e.key: e for e in EXPORT_REGISTRY}
@@ -227,8 +228,8 @@ async def capabilities():
     for e in EXPORT_REGISTRY:
         entry = {"key": e.key, "label": e.label}
         exportable.append(entry)
-        if e.paginated:
-            browsable.append(entry)
+        if e.paginated or e.singleton:
+            browsable.append({**entry, "singleton": e.singleton})
         if e.importable:
             importable.append(entry)
         else:
@@ -291,18 +292,28 @@ async def browse_entity(entity_key: str, session: str = Query(...)):
     entity = ENTITY_MAP.get(entity_key)
     if not entity:
         return JSONResponse({"error": f"Unknown entity: {entity_key}"}, status_code=404)
-    if not entity.paginated:
+    if not entity.paginated and not entity.singleton:
         return JSONResponse({"error": f"{entity.label} is not browsable"}, status_code=400)
     client = _make_client(session)
     try:
-        pages = await asyncio.to_thread(
-            client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
-        raw = _nodes(pages)
+        if entity.singleton:
+            result = await asyncio.to_thread(client.execute, entity.query, None)
+            node = result.get("data", {}).get(entity.data_key, {})
+            raw = [node] if node else []
+        else:
+            pages = await asyncio.to_thread(
+                client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
+            raw = _nodes(pages)
     except (TwingateAuthError, TwingateAPIError, Exception) as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
-    rows = [_flatten_node(n) for n in raw]
-    columns = _auto_columns(rows, entity_key)
-    return {"entity": entity_key, "label": entity.label, "columns": columns, "rows": rows, "count": len(rows)}
+    if entity.singleton:
+        rows = [{k: v for k, v in raw[0].items() if k not in _SKIP_KEYS}] if raw else []
+        columns = [{"key": k, "label": _camel_to_title(k)} for k in rows[0]] if rows else []
+    else:
+        rows = [_flatten_node(n) for n in raw]
+        columns = _auto_columns(rows, entity_key)
+    return {"entity": entity_key, "label": entity.label, "columns": columns,
+            "rows": rows, "count": len(rows), "singleton": entity.singleton}
 
 
 @app.get("/api/export/stream")
@@ -935,6 +946,13 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .sess-pill .tenant { font-family: var(--mono); font-size: 11px; color: var(--dim); }
 .sess-pill .x { color: var(--dim); font-size: 14px; margin-left: 2px; cursor: pointer; line-height: 1; }
 .sess-pill .x:hover { color: var(--err); }
+.sess-pill:hover { transform: scale(1.03); box-shadow: 0 0 12px rgba(16,185,129,.12); }
+.sess-pill.loading { pointer-events: none; opacity: .7; }
+.sess-pill.loading::after { content: ''; display: inline-block; width: 10px; height: 10px; border: 2px solid var(--accent); border-top-color: transparent; border-radius: 50%; animation: spin .6s linear infinite; margin-left: 6px; }
+.sess-pills.disabled .sess-pill { pointer-events: none; opacity: .5; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.connect-loading .btn-p { pointer-events: none; opacity: .6; }
+.connect-loading .btn-p::after { content: ' ...'; }
 .conn-sep { text-align: center; color: var(--dim); font-size: 11px; margin: var(--sp-3) 0; text-transform: uppercase; letter-spacing: .1em; }
 .conn-form { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
 .conn-form input { flex: 1; min-width: 140px; background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: 4px; font-family: var(--mono); font-size: 13px; transition: border-color .2s; }
@@ -1041,6 +1059,15 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .notes { background: var(--warn-bg); border: 1px solid rgba(245,158,11,.25); border-radius: 6px; padding: var(--sp-4); margin-top: var(--sp-4); font-size: 13px; line-height: 1.7; }
 .notes h4 { color: var(--warn); font-size: 11px; text-transform: uppercase; letter-spacing: .1em; margin-bottom: var(--sp-2); }
 .notes ul { padding-left: 18px; } .notes li { margin-bottom: var(--sp-1); }
+
+/* ── Singleton Card ────────────────────────────────────────── */
+.singleton-card { font-family: var(--mono); font-size: 13px; }
+.singleton-card .sc-row { padding: var(--sp-2) 0; border-bottom: 1px solid rgba(128,128,128,.1); display: flex; gap: var(--sp-4); }
+.singleton-card .sc-row:last-child { border-bottom: none; }
+.singleton-card .sc-key { color: var(--dim); min-width: 140px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+.singleton-card .sc-val { color: var(--bright); word-break: break-all; }
+.singleton-card .sc-list { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.singleton-card .sc-tag { background: var(--elevated); border: 1px solid var(--border); padding: 2px 8px; border-radius: 12px; font-size: 11px; }
 
 /* ── Toast ─────────────────────────────────────────────────── */
 .toast-container { position: fixed; top: var(--sp-4); right: var(--sp-4); z-index: 200; display: flex; flex-direction: column; gap: var(--sp-2); }
@@ -1194,30 +1221,43 @@ async function loadSessions() {
     const r = await fetch('/api/sessions'); const ss = await r.json();
     const el = document.getElementById('sess-list');
     if (!ss.length) { el.innerHTML = '<div class="conn-label">No saved sessions</div>'; return; }
-    let h = '<div class="conn-label">Saved sessions</div><div class="sess-pills">';
+    el.innerHTML = '<div class="conn-label">Saved sessions</div><div class="sess-pills" id="sess-pills"></div>';
+    const container = document.getElementById('sess-pills');
     ss.forEach(s => {
-      h += '<div class="sess-pill" onclick="connSession(\\'' + esc(s.name) + '\\',\\'' + esc(s.tenant) + '\\')">'
-        + esc(s.name) + ' <span class="tenant">' + esc(s.tenant) + '</span>'
-        + '<span class="x" onclick="event.stopPropagation();delSession(\\'' + esc(s.name) + '\\')">&times;</span></div>';
+      const pill = document.createElement('div');
+      pill.className = 'sess-pill';
+      pill.dataset.name = s.name;
+      pill.dataset.tenant = s.tenant;
+      pill.title = 'Click to connect to ' + s.tenant;
+      pill.innerHTML = esc(s.name) + ' <span class="tenant">' + esc(s.tenant) + '</span><span class="x">&times;</span>';
+      pill.addEventListener('click', () => connSession(s.name, s.tenant));
+      pill.querySelector('.x').addEventListener('click', e => { e.stopPropagation(); delSession(s.name); });
+      container.appendChild(pill);
     });
-    h += '</div>'; el.innerHTML = h;
   } catch (e) { console.error(e); }
 }
 
 async function connSession(name, tenant) {
+  const pill = document.querySelector('.sess-pill[data-name="' + CSS.escape(name) + '"]');
+  const container = document.getElementById('sess-pills');
+  if (pill) pill.classList.add('loading');
+  if (container) container.classList.add('disabled');
   try {
     const r = await fetch('/api/test-session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session: name }) });
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Session invalid'); return; }
-  } catch (e) { toast('Connection test failed'); return; }
-  S.session = name; S.tenant = tenant;
-  setConnected(true);
+    S.session = name; S.tenant = tenant;
+    setConnected(true);
+  } catch (e) { toast('Connection test failed'); }
+  finally { if (pill) pill.classList.remove('loading'); if (container) container.classList.remove('disabled'); }
 }
 
 async function connDirect() {
   const t = document.getElementById('inp-tenant').value.trim();
   const k = document.getElementById('inp-key').value.trim();
   if (!t || !k) { toast('Enter tenant name and API key'); return; }
+  const form = document.querySelector('.conn-form');
+  form.classList.add('connect-loading');
   try {
     const r = await fetch('/api/sessions/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tenant: t, token: k }) });
     const d = await r.json();
@@ -1229,6 +1269,7 @@ async function connDirect() {
     setConnected(true);
     toast('Session "' + d.name + '" saved', 'success');
   } catch (e) { toast(e.message); }
+  finally { form.classList.remove('connect-loading'); }
 }
 
 async function delSession(name) {
@@ -1326,18 +1367,37 @@ function showBrowseTable(d) {
   }
   document.getElementById('browse-empty').style.display = 'none';
   document.getElementById('browse-content').style.display = 'block';
-  document.getElementById('browse-label').innerHTML = esc(d.label) + ' &mdash; <span class="ct">' + d.count + '</span>';
-  updateStatusLine(d.count, d.count, d.label);
+  document.getElementById('browse-label').innerHTML = esc(d.label) + (d.singleton ? '' : ' &mdash; <span class="ct">' + d.count + '</span>');
   const tbl = document.getElementById('browse-table');
-  let h = '<thead><tr>';
-  d.columns.forEach(c => { h += '<th>' + esc(c.label) + '</th>'; });
-  h += '</tr></thead><tbody>';
-  d.rows.forEach(row => {
-    h += '<tr>'; d.columns.forEach(c => { h += '<td>' + renderCell(row[c.key]) + '</td>'; }); h += '</tr>';
-  });
-  h += '</tbody>'; tbl.innerHTML = h;
+
+  if (d.singleton && d.rows.length === 1) {
+    let h = '<div class="singleton-card">';
+    const row = d.rows[0];
+    for (const [k, v] of Object.entries(row)) {
+      h += '<div class="sc-row"><span class="sc-key">' + esc(k) + '</span><span class="sc-val">';
+      if (Array.isArray(v)) {
+        h += '<div class="sc-list">' + (v.length ? v.map(item => '<span class="sc-tag">' + esc(String(item)) + '</span>').join('') : '<span style="color:var(--dim)">none</span>') + '</div>';
+      } else {
+        h += renderCell(v);
+      }
+      h += '</span></div>';
+    }
+    h += '</div>';
+    tbl.innerHTML = h;
+    updateStatusLine(1, 1, d.label);
+  } else {
+    let h = '<thead><tr>';
+    d.columns.forEach(c => { h += '<th>' + esc(c.label) + '</th>'; });
+    h += '</tr></thead><tbody>';
+    d.rows.forEach(row => {
+      h += '<tr>'; d.columns.forEach(c => { h += '<td>' + renderCell(row[c.key]) + '</td>'; }); h += '</tr>';
+    });
+    h += '</tbody>'; tbl.innerHTML = h;
+    updateStatusLine(d.count, d.count, d.label);
+  }
+
   const pill = document.querySelector('.entity-pill[data-key="' + d.entity + '"]');
-  if (pill && !pill.querySelector('.badge')) {
+  if (pill && !pill.querySelector('.badge') && !d.singleton) {
     const b = document.createElement('span'); b.className = 'badge'; b.textContent = d.count; pill.appendChild(b);
   }
 }
