@@ -1901,7 +1901,7 @@ async function loadEntity(key) {
         const pct = Math.round(d.items / estTotal * 100);
         detail = d.items + ' of ~' + estTotal + ' items (' + pct + '%)';
       } else {
-        detail = d.items + ' items loaded';
+        detail = d.items + ' items loaded (~' + (d.page * 50) + '+ expected at 50/page)';
       }
       const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + detail;
       updateBanner(msg);
