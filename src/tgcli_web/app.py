@@ -32,6 +32,7 @@ from tgcli.queries import connectors as conn_q
 from tgcli.queries import devices as dev_q
 from tgcli.queries import dnssec as dns_q
 from tgcli.queries import groups as grp_q
+from tgcli.queries import mappings as map_q
 from tgcli.queries import networks as net_q
 from tgcli.queries import policies as pol_q
 from tgcli.queries import resources as res_q
@@ -510,6 +511,68 @@ async def global_search(q: str = Query(...), session: str = Query(...)):
         except Exception:
             continue
     return {"query": q, "results": results, "total": sum(r["count"] for r in results)}
+
+
+@app.get("/api/relationships/user-network")
+async def rel_user_network(session: str = Query(...)):
+    client = _make_client(session)
+    try:
+        pages = await asyncio.to_thread(
+            client.paginate, map_q.LIST_USER_RN_MAPPINGS, lambda c: {"cursor": c}, "users")
+        users = _nodes(pages)
+    except (TwingateAuthError, TwingateAPIError, Exception) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+    rows: list[dict] = []
+    for u in users:
+        networks: set[str] = set()
+        resources: set[str] = set()
+        for ge in (u.get("groups") or {}).get("edges", []):
+            for re in (ge.get("node", {}).get("resources") or {}).get("edges", []):
+                rn = re.get("node", {})
+                resources.add(rn.get("name", ""))
+                nn = (rn.get("remoteNetwork") or {}).get("name")
+                if nn:
+                    networks.add(nn)
+        rows.append({"email": u.get("email", ""), "user": f"{u.get('firstName','')} {u.get('lastName','')}".strip(),
+                      "networks": len(networks), "resources": len(resources),
+                      "network_list": sorted(networks), "resource_list": sorted(resources)})
+    columns = [{"key": "email", "label": "Email"}, {"key": "user", "label": "Name"},
+               {"key": "networks", "label": "Networks"}, {"key": "resources", "label": "Resources"}]
+    return {"entity": "_rel_user_network", "label": "User → Network", "columns": columns,
+            "rows": rows, "count": len(rows), "view": "relationship"}
+
+
+@app.get("/api/relationships/resource-connectivity")
+async def rel_resource_connectivity(session: str = Query(...)):
+    client = _make_client(session)
+    try:
+        conn_pages = await asyncio.to_thread(
+            client.paginate, conn_q.LIST_CONNECTORS, lambda c: {"cursor": c}, "connectors")
+        connectors = _nodes(conn_pages)
+        res_pages = await asyncio.to_thread(
+            client.paginate, res_q.LIST_RESOURCES, lambda c: {"cursor": c}, "resources")
+        resources = _nodes(res_pages)
+    except (TwingateAuthError, TwingateAPIError, Exception) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+    net_alive: dict[str, list[str]] = {}
+    for c in connectors:
+        rn_id = (c.get("remoteNetwork") or {}).get("id")
+        if rn_id and c.get("state") == "ALIVE":
+            net_alive.setdefault(rn_id, []).append(c.get("name", ""))
+    rows: list[dict] = []
+    for r in resources:
+        rn = r.get("remoteNetwork") or {}
+        rn_id = rn.get("id", "")
+        alive = net_alive.get(rn_id, [])
+        rows.append({"name": r.get("name", ""), "active": r.get("isActive", False),
+                      "address": (r.get("address") or {}).get("value", ""),
+                      "network": rn.get("name", ""), "alive_connectors": len(alive),
+                      "reachable": len(alive) > 0})
+    columns = [{"key": "name", "label": "Resource"}, {"key": "active", "label": "Active"},
+               {"key": "address", "label": "Address"}, {"key": "network", "label": "Network"},
+               {"key": "alive_connectors", "label": "Live Connectors"}, {"key": "reachable", "label": "Reachable"}]
+    return {"entity": "_rel_connectivity", "label": "Resource Connectivity", "columns": columns,
+            "rows": rows, "count": len(rows), "view": "relationship"}
 
 
 _request_config: dict[str, dict[str, int]] = {}
@@ -1218,6 +1281,31 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .toast.success { background: var(--accent-bg); border: 1px solid var(--accent); color: var(--accent); }
 .toast.warn { background: var(--warn-bg); border: 1px solid var(--warn); color: var(--warn); }
 
+/* ── Relationship view separator ──────────────────────────── */
+.picker-sep { width: 1px; height: 20px; background: var(--border); margin: 0 2px; align-self: center; }
+
+/* ── Refresh + Timestamp ──────────────────────────────────── */
+.refresh-btn { background: none; border: 1px solid var(--border); color: var(--dim); width: 26px; height: 26px; border-radius: 4px; cursor: pointer; font-size: 13px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; }
+.refresh-btn:hover { border-color: var(--accent); color: var(--accent); }
+.timestamp { font-family: var(--mono); font-size: 10px; color: var(--dim); }
+
+/* ── Copy cell tooltip ────────────────────────────────────── */
+.data-table td { cursor: pointer; position: relative; }
+.data-table td:active { background: var(--accent-bg); }
+.copied-tip { position: absolute; top: -20px; left: 50%; transform: translateX(-50%); background: var(--accent); color: #000; font-size: 9px; padding: 1px 6px; border-radius: 3px; pointer-events: none; animation: fadeOut .8s ease-out forwards; }
+@keyframes fadeOut { 0% { opacity: 1; } 100% { opacity: 0; } }
+
+/* ── Help tour ────────────────────────────────────────────── */
+.help-tip { position: absolute; background: var(--accent); color: #000; font-size: 11px; padding: 6px 12px; border-radius: 6px; max-width: 220px; line-height: 1.4; z-index: 60; box-shadow: var(--shadow); }
+.help-tip::after { content: ''; position: absolute; bottom: -6px; left: 20px; border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 6px solid var(--accent); }
+.help-tip .ht-dismiss { background: rgba(0,0,0,.2); border: none; color: #000; font-size: 10px; padding: 2px 8px; border-radius: 3px; cursor: pointer; margin-top: 4px; float: right; }
+
+/* ── Skeleton ─────────────────────────────────────────────── */
+.skeleton { background: linear-gradient(90deg, var(--elevated) 25%, var(--border) 50%, var(--elevated) 75%); background-size: 200% 100%; animation: shimmer 1.5s infinite; border-radius: 4px; }
+@keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+.skel-row { display: flex; gap: var(--sp-3); padding: 10px 12px; }
+.skel-block { height: 14px; border-radius: 4px; }
+
 /* ── Animations ───────────────────────────────────────────── */
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
 @keyframes slideIn { from { opacity: 0; transform: translateX(20px); } to { opacity: 1; transform: translateX(0); } }
@@ -1247,6 +1335,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
         <button class="btn-disc" onclick="disconnect()">Switch</button>
       </div>
       <button class="theme-toggle" onclick="openSettings()" title="Settings" aria-label="Settings" style="display:none" id="settings-btn">&#9881;</button>
+      <button class="theme-toggle" onclick="showHelp()" title="Help" aria-label="Help" id="help-btn" style="display:none">?</button>
       <button class="theme-toggle" onclick="cycleTheme()" title="Toggle theme" aria-label="Toggle theme">&#9681;</button>
     </div>
   </div>
@@ -1273,6 +1362,8 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
       <div class="browse-toolbar">
         <span class="browse-label" id="browse-label"></span>
         <div class="browse-right">
+          <span class="timestamp" id="browse-ts"></span>
+          <button class="refresh-btn" onclick="refreshEntity()" title="Refresh">&#8635;</button>
           <input class="search-input" id="search-input" placeholder="Filter..." oninput="filterTable(this.value)" aria-label="Filter table">
           <button class="btn btn-s btn-xs" onclick="dlCSV()">CSV</button>
           <button class="btn btn-s btn-xs" onclick="dlJSON()">JSON</button>
@@ -1282,7 +1373,9 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
       <div class="table-status" id="browse-status"></div>
     </div>
     <div id="browse-loading" class="panel" style="display:none">
-      <div class="erow"><span class="eicon a">&#9673;</span><span class="ename">Loading...</span></div>
+      <div class="skel-row"><div class="skeleton skel-block" style="width:25%"></div><div class="skeleton skel-block" style="width:15%"></div><div class="skeleton skel-block" style="width:30%"></div><div class="skeleton skel-block" style="width:20%"></div></div>
+      <div class="skel-row"><div class="skeleton skel-block" style="width:20%"></div><div class="skeleton skel-block" style="width:18%"></div><div class="skeleton skel-block" style="width:28%"></div><div class="skeleton skel-block" style="width:22%"></div></div>
+      <div class="skel-row"><div class="skeleton skel-block" style="width:22%"></div><div class="skeleton skel-block" style="width:16%"></div><div class="skeleton skel-block" style="width:32%"></div><div class="skeleton skel-block" style="width:18%"></div></div>
     </div>
     <div id="browse-empty" style="display:none;text-align:center;padding:var(--sp-6);color:var(--dim)"></div>
 
@@ -1456,7 +1549,11 @@ function setConnected(c) {
     if (S.caps && S.caps.browsable && S.caps.browsable.length) loadEntity(S.caps.browsable[0].key);
     S.heartbeatId = setInterval(heartbeat, 60000);
     loadHealthDashboard();
+    document.getElementById('help-btn').style.display = 'flex';
+    setTimeout(applyDeepLink, 200);
+    if (!localStorage.getItem('tg-help-seen')) { localStorage.setItem('tg-help-seen', '1'); setTimeout(showHelp, 500); }
   } else {
+    document.getElementById('help-btn').style.display = 'none';
     if (S.heartbeatId) clearInterval(S.heartbeatId);
     document.getElementById('health-panel').style.display = 'none';
   }
@@ -1492,14 +1589,25 @@ function openModal(title, bodyHtml, buttons) {
 function closeModal() { document.getElementById('modal').classList.remove('open'); }
 
 /* ── Browse ────────────────────────────────────────────────── */
+const REL_VIEWS = [
+  { key: '_rel_user_network', label: 'User → Network', url: '/api/relationships/user-network' },
+  { key: '_rel_connectivity', label: 'Connectivity', url: '/api/relationships/resource-connectivity' },
+];
 function renderPicker() {
   if (!S.caps || !S.caps.browsable) return;
   const el = document.getElementById('entity-picker');
   if (el.children.length) return;
-  S.caps.browsable.forEach((e, i) => {
+  S.caps.browsable.forEach(e => {
     const btn = document.createElement('button');
     btn.className = 'entity-pill'; btn.dataset.key = e.key;
     btn.textContent = e.label; btn.onclick = () => loadEntity(e.key);
+    el.appendChild(btn);
+  });
+  const sep = document.createElement('div'); sep.className = 'picker-sep'; el.appendChild(sep);
+  REL_VIEWS.forEach(rv => {
+    const btn = document.createElement('button');
+    btn.className = 'entity-pill'; btn.dataset.key = rv.key;
+    btn.textContent = rv.label; btn.onclick = () => loadRelView(rv);
     el.appendChild(btn);
   });
 }
@@ -1516,7 +1624,7 @@ async function loadEntity(key) {
     const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Failed to load'); return; }
-    S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows; showBrowseTable(d);
+    S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows; showBrowseTable(d); pushUrl();
   } catch (e) { toast(e.message); }
   finally { document.getElementById('browse-loading').style.display = 'none'; }
 }
@@ -1562,6 +1670,7 @@ function showBrowseTable(d) {
     updateStatusLine(d.count, d.count, d.label);
   }
 
+  document.getElementById('browse-ts').textContent = 'fetched ' + new Date().toLocaleTimeString();
   const pill = document.querySelector('.entity-pill[data-key="' + d.entity + '"]');
   if (pill && !pill.querySelector('.badge') && !d.singleton) {
     const b = document.createElement('span'); b.className = 'badge'; b.textContent = d.count; pill.appendChild(b);
@@ -1590,12 +1699,89 @@ function filterTable(term) {
     if (vis) shown++;
   });
   updateStatusLine(shown, S.browseData.count, S.browseData.label);
+  pushUrl();
 }
 
 function updateStatusLine(shown, total, label) {
   const el = document.getElementById('browse-status');
   el.textContent = shown === total ? 'Showing ' + total + ' ' + label.toLowerCase()
     : 'Showing ' + shown + ' of ' + total + ' ' + label.toLowerCase();
+}
+
+/* ── Relationship Views ────────────────────────────────────── */
+async function loadRelView(rv) {
+  document.querySelectorAll('.entity-pill').forEach(p => p.classList.toggle('on', p.dataset.key === rv.key));
+  S.browseEntity = rv.key;
+  document.getElementById('search-input').value = '';
+  if (S.browseCache[rv.key]) { S.browseData = S.browseCache[rv.key]; showBrowseTable(S.browseData); return; }
+  document.getElementById('browse-content').style.display = 'none';
+  document.getElementById('browse-empty').style.display = 'none';
+  document.getElementById('browse-loading').style.display = 'block';
+  try {
+    const r = await fetch(rv.url + '?session=' + encodeURIComponent(S.session));
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || 'Failed'); return; }
+    S.browseData = d; S.browseCache[rv.key] = d; showBrowseTable(d);
+  } catch (e) { toast(e.message); }
+  finally { document.getElementById('browse-loading').style.display = 'none'; }
+}
+
+/* ── Refresh ──────────────────────────────────────────────── */
+function refreshEntity() {
+  if (!S.browseEntity) return;
+  delete S.browseCache[S.browseEntity];
+  const rv = REL_VIEWS.find(r => r.key === S.browseEntity);
+  if (rv) loadRelView(rv); else loadEntity(S.browseEntity);
+}
+
+/* ── Cell Copy ────────────────────────────────────────────── */
+document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('browse-table')?.addEventListener('click', e => {
+    const td = e.target.closest('td');
+    if (!td) return;
+    const text = td.textContent.trim();
+    if (!text || text === '—') return;
+    navigator.clipboard.writeText(text).then(() => {
+      const tip = document.createElement('span'); tip.className = 'copied-tip'; tip.textContent = 'Copied';
+      td.appendChild(tip); setTimeout(() => tip.remove(), 800);
+    });
+  });
+});
+
+/* ── Deep Linking ─────────────────────────────────────────── */
+function applyDeepLink() {
+  const params = new URLSearchParams(window.location.search);
+  const entity = params.get('entity');
+  const search = params.get('search');
+  if (entity && S.connected) {
+    const rv = REL_VIEWS.find(r => r.key === entity);
+    const p = rv ? loadRelView(rv) : loadEntity(entity);
+    if (p && p.then) p.then(() => { if (search) { document.getElementById('search-input').value = search; filterTable(search); } });
+  }
+}
+function pushUrl() {
+  if (!S.browseEntity) return;
+  const search = document.getElementById('search-input')?.value || '';
+  const params = new URLSearchParams();
+  params.set('entity', S.browseEntity);
+  if (search) params.set('search', search);
+  history.replaceState(null, '', '?' + params.toString());
+}
+
+/* ── Help Tour ────────────────────────────────────────────── */
+function showHelp() {
+  openModal('Quick Guide', '<div style="font-size:13px;line-height:1.8">'
+    + '<p><strong>Entity Picker</strong> — click any pill to browse. Relationship views are after the separator.</p>'
+    + '<p><strong>Search</strong> — filter box searches visible columns. Header search searches ALL entities.</p>'
+    + '<p><strong>Click a row</strong> — opens detail panel with all fields and copy buttons.</p>'
+    + '<p><strong>Click a cell</strong> — copies the value to clipboard.</p>'
+    + '<p><strong>Column headers</strong> — click to sort ascending/descending.</p>'
+    + '<p><strong>CSV / JSON</strong> — download the current view.</p>'
+    + '<p><strong>Export All</strong> — full tenant snapshot as ZIP.</p>'
+    + '<p><strong>Import</strong> — upload export ZIP, review diff, then apply.</p>'
+    + '<p><strong>Keyboard</strong> — <code>/</code> search, <code>1-9</code> switch entities, <code>Esc</code> close.</p>'
+    + '<p><strong>Settings</strong> — gear icon for request config and read-only mode.</p></div>',
+    [{ label: 'Got it', cls: 'btn-p', action: closeModal }]);
 }
 
 /* ── Health Dashboard ──────────────────────────────────────── */
@@ -1743,7 +1929,11 @@ function openSettings() {
       + '<div class="settings-field"><label>Timeout (s)</label><input type="number" id="cfg-timeout" value="' + (cfg.timeout||30) + '" min="5" max="120"></div>'
       + '<div class="settings-field"><label>Read-only mode</label><div style="padding-top:6px"><label style="cursor:pointer;font-size:13px;color:var(--text)">'
       + '<input type="checkbox" id="cfg-readonly" ' + (S.readOnly?'checked':'') + ' style="accent-color:var(--accent)"> Disable write operations</label></div></div>'
-      + '</div>', [
+      + '</div>'
+      + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
+      + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Updates</div>'
+      + '<div style="font-family:var(--mono);font-size:12px;background:var(--input);padding:var(--sp-2) var(--sp-3);border-radius:4px;user-select:all">'
+      + 'pip install --upgrade tgcli tgcli-web-py</div></div>', [
       { label: 'Cancel', cls: 'btn-s', action: closeModal },
       { label: 'Save', cls: 'btn-p', action: saveSettings }
     ]);
