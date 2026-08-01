@@ -1483,6 +1483,10 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .help-tip::after { content: ''; position: absolute; bottom: -6px; left: 20px; border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 6px solid var(--accent); }
 .help-tip .ht-dismiss { background: rgba(0,0,0,.2); border: none; color: #000; font-size: 10px; padding: 2px 8px; border-radius: 3px; cursor: pointer; margin-top: 4px; float: right; }
 
+/* ── Fetch Banner ──────────────────────────────────────────── */
+.fetch-banner { background: var(--accent-bg); border: 1px solid var(--accent); border-radius: var(--r); padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-3); font-family: var(--mono); font-size: var(--fs-sm); color: var(--accent); display: flex; align-items: center; gap: var(--sp-3); }
+.fetch-banner .fb-spinner { width: 14px; height: 14px; border: 2px solid var(--accent); border-top-color: transparent; border-radius: 50%; animation: spin .6s linear infinite; flex-shrink: 0; }
+
 .browse-error { text-align: center; padding: var(--sp-5); color: var(--dim); }
 .browse-error .be-msg { margin-bottom: var(--sp-3); font-family: var(--mono); font-size: 12px; color: var(--err); }
 
@@ -1544,6 +1548,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 
   <!-- Main content (hidden until connected) -->
   <div id="main-content" style="display:none">
+    <div class="fetch-banner" id="fetch-banner" style="display:none"><div class="fb-spinner"></div><span id="fetch-banner-text">Fetching data...</span></div>
     <div class="panel" id="health-panel" style="display:none"><div class="health-grid" id="health-grid"></div></div>
     <div class="bulk-bar">
       <button class="btn btn-p" onclick="openExportModal()">Export All to ZIP</button>
@@ -1858,14 +1863,16 @@ async function loadEntity(key) {
   const cached = S.browseCache[key] || cacheGet(key);
   if (cached) {
     S.browseData = cached; S.browseCache[key] = cached; showBrowseTable(cached); pushUrl();
+    document.getElementById('fetch-banner').style.display = 'none';
     return;
   }
   document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-empty').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'block';
   const loadStart = Date.now();
-  const lbl = document.querySelector('#browse-loading .ename');
-  if (lbl) lbl.textContent = 'Fetching data...';
+  const banner = document.getElementById('fetch-banner');
+  const bannerText = document.getElementById('fetch-banner-text');
+  banner.style.display = 'flex'; bannerText.textContent = 'Fetching data...';
   const entity = S.caps?.browsable?.find(e => e.key === key);
   const isSingleton = entity?.singleton;
 
@@ -1876,7 +1883,7 @@ async function loadEntity(key) {
       if (!r.ok) { showBrowseError(d.error || 'Failed'); return; }
       S.browseData = d; S.browseCache[key] = d; cacheSet(key, d); showBrowseTable(d); pushUrl();
     } catch (e) { showBrowseError(e.message); }
-    finally { document.getElementById('browse-loading').style.display = 'none'; }
+    finally { document.getElementById('browse-loading').style.display = 'none'; banner.style.display = 'none'; }
     return;
   }
 
@@ -1885,23 +1892,26 @@ async function loadEntity(key) {
   const es = new EventSource('/api/browse/' + key + '/stream?session=' + encodeURIComponent(S.session));
   es.onmessage = e => {
     const d = JSON.parse(e.data);
-    if (d.type === 'progress' && lbl) {
+    if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
-      lbl.innerHTML = 'Fetching ' + esc(S.browseEntity) + '... <strong>' + elapsed + 's</strong> &mdash; '
-        + 'page ' + d.page + ', <strong>' + d.items + '</strong> items loaded'
-        + (d.has_more ? '' : ' (finalizing)');
+      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + d.items + ' items loaded';
+      bannerText.innerHTML = msg;
+      const lbl2 = document.querySelector('#browse-loading .ename');
+      if (lbl2) lbl2.innerHTML = msg;
     } else if (d.type === 'complete') {
       es.close();
       document.getElementById('browse-loading').style.display = 'none';
+      banner.style.display = 'none';
       S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
       cacheSet(key, d); showBrowseTable(d); pushUrl();
     } else if (d.type === 'error') {
       es.close();
       document.getElementById('browse-loading').style.display = 'none';
+      banner.style.display = 'none';
       showBrowseError(d.message);
     }
   };
-  es.onerror = () => { es.close(); document.getElementById('browse-loading').style.display = 'none'; showBrowseError('Connection lost during fetch'); };
+  es.onerror = () => { es.close(); document.getElementById('browse-loading').style.display = 'none'; banner.style.display = 'none'; showBrowseError('Connection lost during fetch'); };
 }
 
 function cleanError(msg) {
