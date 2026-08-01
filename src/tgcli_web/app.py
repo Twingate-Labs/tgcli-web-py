@@ -604,6 +604,31 @@ async def rel_resource_connectivity(session: str = Query(...)):
             "rows": rows, "count": len(rows), "view": "relationship"}
 
 
+@app.post("/api/update")
+async def run_update():
+    import subprocess
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run, ["pip", "install", "--upgrade", "tgcli", "tgcli-web-py"],
+            capture_output=True, text=True, timeout=120)
+        return {"ok": result.returncode == 0, "output": result.stdout[-500:] if result.stdout else "",
+                "error": result.stderr[-500:] if result.stderr else ""}
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+@app.get("/api/versions")
+async def get_versions():
+    import importlib.metadata
+    versions = {}
+    for pkg in ("tgcli", "tgcli-web-py"):
+        try:
+            versions[pkg] = importlib.metadata.version(pkg)
+        except Exception:
+            versions[pkg] = "unknown"
+    return versions
+
+
 _request_config: dict[str, dict[str, int]] = {}
 
 
@@ -657,7 +682,7 @@ async def _export_gen(session: str) -> AsyncGenerator[str, None]:
                 nodes = _nodes(pages)
             else:
                 result = await asyncio.to_thread(client.execute, entity.query, None)
-                nodes = result.get("data", {}).get("dnsFilteringProfile", {})
+                nodes = result.get("data", {}).get(entity.data_key, {})
 
             export_data[entity.key] = nodes
             count = len(nodes) if isinstance(nodes, list) else 1
@@ -1113,8 +1138,10 @@ header { border-bottom: 1px solid var(--border); padding: 12px 0; background: va
 .hdr-status { display: flex; align-items: center; gap: var(--sp-2); font-family: var(--mono); font-size: 12px; color: var(--dim); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); transition: background .3s, box-shadow .3s; }
 .dot.on { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
-.theme-toggle { background: none; border: 1px solid var(--border); color: var(--dim); width: 28px; height: 28px; border-radius: 4px; cursor: pointer; font-size: 14px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; }
-.theme-toggle:hover { border-color: var(--border2); color: var(--text); }
+.dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+.hdr-btn { background: none; border: 1px solid var(--border); color: var(--dim); width: 28px; height: 28px; border-radius: 4px; cursor: pointer; font-size: 14px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; }
+.hdr-btn:hover { border-color: var(--border2); color: var(--text); }
+.hdr-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .btn-disc { background: none; border: 1px solid var(--border); color: var(--dim); padding: 3px 8px; border-radius: 3px; font-size: 10px; cursor: pointer; font-family: var(--sans); transition: border-color .2s, color .2s; letter-spacing: .04em; text-transform: uppercase; }
 .btn-disc:hover { border-color: var(--border2); color: var(--text); }
 
@@ -1176,7 +1203,8 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r); }
 .data-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
 .data-table th { background: var(--elevated); color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: .08em; padding: 8px 10px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--border); font-weight: 600; position: sticky; top: 0; }
-.data-table td { padding: 7px 10px; border-bottom: 1px solid rgba(128,128,128,.1); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.data-table td { padding: 7px 10px; border-bottom: 1px solid rgba(128,128,128,.1); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: background .15s; }
+.data-table td:hover { background: rgba(16,185,129,.06); }
 .data-table tr:nth-child(even) { background: var(--accent-bg); }
 .data-table tr:hover { background: rgba(16,185,129,.05); }
 .data-table tr.hidden { display: none; }
@@ -1207,7 +1235,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .dp-row { padding: var(--sp-2) 0; border-bottom: 1px solid rgba(128,128,128,.1); }
 .dp-row:last-child { border-bottom: none; }
 .dp-key { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin-bottom: 2px; display: flex; justify-content: space-between; align-items: center; }
-.dp-val { font-family: var(--mono); font-size: 12px; color: var(--bright); word-break: break-all; }
+.dp-val { font-family: var(--mono); font-size: 12px; color: var(--bright); word-break: break-word; }
 .dp-copy { background: none; border: 1px solid var(--border); color: var(--dim); font-size: 9px; padding: 1px 5px; border-radius: 3px; cursor: pointer; text-transform: uppercase; letter-spacing: .05em; }
 .dp-copy:hover { color: var(--accent); border-color: var(--accent); }
 .dp-nested { background: var(--elevated); border-radius: 4px; padding: var(--sp-2) var(--sp-3); font-family: var(--mono); font-size: 11px; white-space: pre-wrap; max-height: 200px; overflow-y: auto; }
@@ -1316,6 +1344,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 /* ── Refresh + Timestamp ──────────────────────────────────── */
 .refresh-btn { background: none; border: 1px solid var(--border); color: var(--dim); width: 26px; height: 26px; border-radius: 4px; cursor: pointer; font-size: 13px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; }
 .refresh-btn:hover { border-color: var(--accent); color: var(--accent); }
+.refresh-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .timestamp { font-family: var(--mono); font-size: 10px; color: var(--dim); }
 
 /* ── Copy cell tooltip ────────────────────────────────────── */
@@ -1328,6 +1357,14 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .help-tip { position: absolute; background: var(--accent); color: #000; font-size: 11px; padding: 6px 12px; border-radius: 6px; max-width: 220px; line-height: 1.4; z-index: 60; box-shadow: var(--shadow); }
 .help-tip::after { content: ''; position: absolute; bottom: -6px; left: 20px; border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 6px solid var(--accent); }
 .help-tip .ht-dismiss { background: rgba(0,0,0,.2); border: none; color: #000; font-size: 10px; padding: 2px 8px; border-radius: 3px; cursor: pointer; margin-top: 4px; float: right; }
+
+/* ── Request Activity ──────────────────────────────────────── */
+.activity-dot { width: 6px; height: 6px; border-radius: 50%; background: transparent; transition: background .3s; display: inline-block; margin-left: -4px; margin-right: 4px; }
+.activity-dot.active { background: var(--info); animation: pulse .8s ease-in-out infinite; }
+.activity-dot.error { background: var(--err); }
+.activity-dot.warn { background: var(--warn); }
+.browse-error { text-align: center; padding: var(--sp-5); color: var(--dim); }
+.browse-error .be-msg { margin-bottom: var(--sp-3); font-family: var(--mono); font-size: 12px; color: var(--err); }
 
 /* ── Skeleton ─────────────────────────────────────────────── */
 .skeleton { background: linear-gradient(90deg, var(--elevated) 25%, var(--border) 50%, var(--elevated) 75%); background-size: 200% 100%; animation: shimmer 1.5s infinite; border-radius: 4px; }
@@ -1346,6 +1383,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
   .conn-form input { width: 100%; }
   .bulk-bar { flex-direction: column; }
   .browse-toolbar { flex-direction: column; align-items: flex-start; }
+  .settings-grid { grid-template-columns: 1fr; }
 }
 </style>
 
@@ -1358,14 +1396,14 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
         <div class="search-results" id="gs-results"></div>
       </div>
       <div class="hdr-status" id="hdr-status" style="display:none">
-        <span class="dot on"></span>
+        <span class="dot on" id="conn-dot"></span><span class="activity-dot" id="activity-dot"></span>
         <span id="tenant-lbl"></span>
         <span class="readonly-badge" id="ro-badge" style="display:none">Read-only</span>
-        <button class="btn-disc" onclick="disconnect()">Switch</button>
+        <button class="btn btn-s btn-xs" onclick="disconnect()">Switch</button>
       </div>
-      <button class="theme-toggle" onclick="openSettings()" title="Settings" aria-label="Settings" style="display:none" id="settings-btn">&#9881;</button>
-      <button class="theme-toggle" onclick="showHelp()" title="Help" aria-label="Help" id="help-btn" style="display:none">?</button>
-      <button class="theme-toggle" onclick="cycleTheme()" title="Toggle theme" aria-label="Toggle theme">&#9681;</button>
+      <button class="hdr-btn" onclick="openSettings()" title="Settings" aria-label="Settings" style="display:none" id="settings-btn">&#9881;</button>
+      <button class="hdr-btn" onclick="showHelp()" title="Help" aria-label="Help" id="help-btn" style="display:none">?</button>
+      <button class="hdr-btn" id="theme-btn" onclick="cycleTheme()" title="Toggle theme" aria-label="Toggle theme">&#9681;</button>
     </div>
   </div>
 </header>
@@ -1407,6 +1445,10 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
       <div class="skel-row"><div class="skeleton skel-block" style="width:22%"></div><div class="skeleton skel-block" style="width:16%"></div><div class="skeleton skel-block" style="width:32%"></div><div class="skeleton skel-block" style="width:18%"></div></div>
     </div>
     <div id="browse-empty" style="display:none;text-align:center;padding:var(--sp-6);color:var(--dim)"></div>
+    <div id="browse-error" class="browse-error panel" style="display:none">
+      <div class="be-msg" id="browse-error-msg"></div>
+      <button class="btn btn-s" onclick="refreshEntity()">Retry</button>
+    </div>
 
     <div class="bulk-bar">
       <button class="btn btn-p" onclick="openExportModal()">Export All to ZIP</button>
@@ -1474,7 +1516,7 @@ function initTheme() {
 function applyTheme(t) {
   if (t === 'dark') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
-  document.querySelector('.theme-toggle').innerHTML = THEME_ICONS[t] || THEME_ICONS.dark;
+  document.getElementById('theme-btn').innerHTML = THEME_ICONS[t] || THEME_ICONS.dark;
   localStorage.setItem('tg-theme', t);
 }
 function cycleTheme() {
@@ -1598,8 +1640,10 @@ async function heartbeat() {
   if (!S.session) return;
   try {
     const r = await fetch('/api/health?session=' + encodeURIComponent(S.session));
-    if (!r.ok) toast('Connection lost — session may have expired', 'warn');
-  } catch (e) { toast('Connection lost', 'warn'); }
+    const dot = document.getElementById('conn-dot');
+    if (!r.ok) { dot.className = 'dot warn'; toast('Connection lost — session may have expired', 'warn'); }
+    else { dot.className = 'dot on'; }
+  } catch (e) { document.getElementById('conn-dot').className = 'dot warn'; toast('Connection lost', 'warn'); }
 }
 
 /* ── Modal ─────────────────────────────────────────────────── */
@@ -1646,17 +1690,36 @@ async function loadEntity(key) {
   document.querySelectorAll('.entity-pill').forEach(p => p.classList.toggle('on', p.dataset.key === key));
   S.browseEntity = key;
   document.getElementById('search-input').value = '';
+  document.getElementById('browse-error').style.display = 'none';
   if (S.browseCache[key]) { S.browseData = S.browseCache[key]; showBrowseTable(S.browseData); return; }
   document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-empty').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'block';
+  setActivity('active');
   try {
     const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
     const d = await r.json();
-    if (!r.ok) { toast(d.error || 'Failed to load'); return; }
+    if (!r.ok) { showBrowseError(d.error || 'Failed to load'); return; }
     S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows; showBrowseTable(d); pushUrl();
-  } catch (e) { toast(e.message); }
+    setActivity('');
+  } catch (e) { showBrowseError(e.message); }
   finally { document.getElementById('browse-loading').style.display = 'none'; }
+}
+
+function showBrowseError(msg) {
+  setActivity('error');
+  document.getElementById('browse-content').style.display = 'none';
+  document.getElementById('browse-loading').style.display = 'none';
+  document.getElementById('browse-empty').style.display = 'none';
+  document.getElementById('browse-error-msg').textContent = msg;
+  document.getElementById('browse-error').style.display = 'block';
+  toast(msg);
+}
+
+function setActivity(state) {
+  const dot = document.getElementById('activity-dot');
+  dot.className = 'activity-dot' + (state ? ' ' + state : '');
+  if (state === 'error') setTimeout(() => { if (dot.classList.contains('error')) dot.className = 'activity-dot'; }, 5000);
 }
 
 function showBrowseTable(d) {
@@ -1951,23 +2014,51 @@ function toggleReadOnly() {
 }
 
 /* ── Settings Modal ───────────────────────────────────────── */
-function openSettings() {
-  fetch('/api/config?session=' + encodeURIComponent(S.session || '')).then(r => r.json()).then(cfg => {
-    openModal('Settings', '<div class="settings-grid">'
-      + '<div class="settings-field"><label>Max retries</label><input type="number" id="cfg-retries" value="' + (cfg.max_retries||3) + '" min="0" max="10"></div>'
-      + '<div class="settings-field"><label>Throttle wait (s)</label><input type="number" id="cfg-throttle" value="' + (cfg.throttle_wait||60) + '" min="1" max="300"></div>'
-      + '<div class="settings-field"><label>Timeout (s)</label><input type="number" id="cfg-timeout" value="' + (cfg.timeout||30) + '" min="5" max="120"></div>'
-      + '<div class="settings-field"><label>Read-only mode</label><div style="padding-top:6px"><label style="cursor:pointer;font-size:13px;color:var(--text)">'
-      + '<input type="checkbox" id="cfg-readonly" ' + (S.readOnly?'checked':'') + ' style="accent-color:var(--accent)"> Disable write operations</label></div></div>'
-      + '</div>'
-      + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
-      + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Updates</div>'
-      + '<div style="font-family:var(--mono);font-size:12px;background:var(--input);padding:var(--sp-2) var(--sp-3);border-radius:4px;user-select:all">'
-      + 'pip install --upgrade tgcli tgcli-web-py</div></div>', [
-      { label: 'Cancel', cls: 'btn-s', action: closeModal },
-      { label: 'Save', cls: 'btn-p', action: saveSettings }
-    ]);
-  });
+async function openSettings() {
+  const [cfg, ver] = await Promise.all([
+    fetch('/api/config?session=' + encodeURIComponent(S.session || '')).then(r => r.json()),
+    fetch('/api/versions').then(r => r.json()).catch(() => ({}))
+  ]);
+  openModal('Settings', ''
+    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Twingate API Limits</div>'
+    + '<div style="font-family:var(--mono);font-size:12px;margin-bottom:var(--sp-4);padding:var(--sp-2) var(--sp-3);background:var(--elevated);border-radius:4px;display:flex;gap:var(--sp-5)">'
+    + '<span><span style="color:var(--accent)">60</span> reads/min</span>'
+    + '<span><span style="color:var(--warn)">20</span> writes/min</span>'
+    + '<span style="color:var(--dim);font-size:11px">(may vary by account)</span></div>'
+    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Retry Settings</div>'
+    + '<div class="settings-grid">'
+    + '<div class="settings-field"><label>Max retries</label><input type="number" id="cfg-retries" value="' + (cfg.max_retries||3) + '" min="0" max="10"><div style="font-size:10px;color:var(--dim);margin-top:2px">Retries on rate-limited (429) responses</div></div>'
+    + '<div class="settings-field"><label>Throttle wait (s)</label><input type="number" id="cfg-throttle" value="' + (cfg.throttle_wait||60) + '" min="1" max="300"><div style="font-size:10px;color:var(--dim);margin-top:2px">Seconds to wait between retries</div></div>'
+    + '<div class="settings-field"><label>Timeout (s)</label><input type="number" id="cfg-timeout" value="' + (cfg.timeout||30) + '" min="5" max="120"><div style="font-size:10px;color:var(--dim);margin-top:2px">Max wait per API request</div></div>'
+    + '</div>'
+    + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
+    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Safety</div>'
+    + '<label style="cursor:pointer;font-size:13px;color:var(--text);display:flex;align-items:center;gap:var(--sp-2)">'
+    + '<input type="checkbox" id="cfg-readonly" ' + (S.readOnly?'checked':'') + ' style="accent-color:var(--accent)"> Read-only mode <span style="font-size:11px;color:var(--dim)">(disables Import and session delete)</span></label></div>'
+    + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
+    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Versions</div>'
+    + '<div style="font-family:var(--mono);font-size:12px;display:flex;gap:var(--sp-4);margin-bottom:var(--sp-3)">'
+    + '<span>tgcli: <span style="color:var(--accent)">' + esc(ver.tgcli || '?') + '</span></span>'
+    + '<span>tgcli-web-py: <span style="color:var(--accent)">' + esc(ver['tgcli-web-py'] || '?') + '</span></span></div>'
+    + '<button class="btn btn-s btn-xs" id="update-btn" onclick="runUpdate()">Check for Updates</button>'
+    + '<span id="update-status" style="font-size:11px;color:var(--dim);margin-left:var(--sp-2)"></span></div>', [
+    { label: 'Cancel', cls: 'btn-s', action: closeModal },
+    { label: 'Save', cls: 'btn-p', action: saveSettings }
+  ]);
+}
+
+async function runUpdate() {
+  const btn = document.getElementById('update-btn');
+  const status = document.getElementById('update-status');
+  btn.disabled = true; btn.textContent = 'Updating...';
+  status.textContent = '';
+  try {
+    const r = await fetch('/api/update', { method: 'POST' });
+    const d = await r.json();
+    if (d.ok) { status.textContent = 'Updated successfully. Restart server to apply.'; status.style.color = 'var(--accent)'; }
+    else { status.textContent = d.error || 'Update failed'; status.style.color = 'var(--err)'; }
+  } catch (e) { status.textContent = e.message; status.style.color = 'var(--err)'; }
+  finally { btn.disabled = false; btn.textContent = 'Check for Updates'; }
 }
 function saveSettings() {
   const cfg = {
