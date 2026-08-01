@@ -1883,6 +1883,11 @@ function cacheSet(entity, data) {
   } catch(e) {}
 }
 function cacheClear(entity) { localStorage.removeItem(cacheKey(entity)); }
+function clearAllCache() {
+  Object.keys(localStorage).filter(k => k.startsWith('tg-browse-')).forEach(k => localStorage.removeItem(k));
+  S.browseCache = {}; S.browseRaw = {};
+  toast('Cache cleared', 'success');
+}
 function relativeTime(ms) {
   const sec = Math.round(ms / 1000);
   if (sec < 60) return sec + 's ago';
@@ -2270,7 +2275,8 @@ async function openSettings() {
     + '<div class="settings-field"><label>Max retries</label><input type="number" id="cfg-retries" value="' + (cfg.max_retries||3) + '" min="0" max="10"><div style="font-size:10px;color:var(--dim);margin-top:2px">Retries on rate-limited (429) responses</div></div>'
     + '<div class="settings-field"><label>Throttle wait (s)</label><input type="number" id="cfg-throttle" value="' + (cfg.throttle_wait||60) + '" min="1" max="300"><div style="font-size:10px;color:var(--dim);margin-top:2px">Seconds to wait between retries</div></div>'
     + '<div class="settings-field"><label>Timeout (s)</label><input type="number" id="cfg-timeout" value="' + (cfg.timeout||30) + '" min="5" max="120"><div style="font-size:10px;color:var(--dim);margin-top:2px">Max wait per API request</div></div>'
-    + '<div class="settings-field"><label>Cache (min)</label><input type="number" id="cfg-cache" value="' + (parseInt(localStorage.getItem('tg-cache-ttl'))||30) + '" min="0" max="1440"><div style="font-size:10px;color:var(--dim);margin-top:2px">Browse data cache duration. 0 = no cache.</div></div>'
+    + '<div class="settings-field"><label>Cache (min)</label><input type="number" id="cfg-cache" value="' + (parseInt(localStorage.getItem('tg-cache-ttl'))||30) + '" min="0" max="1440"><div style="font-size:10px;color:var(--dim);margin-top:2px">Browse data cache duration. 0 = no cache.</div>'
+    + '<button class="btn btn-s btn-xs" style="margin-top:6px" onclick="clearAllCache()">Clear All Cache</button></div>'
     + '</div></div>'
     + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Safety</div>'
