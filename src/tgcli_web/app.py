@@ -1774,7 +1774,7 @@ function setConnected(c) {
     renderPicker();
     if (S.caps && S.caps.browsable && S.caps.browsable.length) loadEntity(S.caps.browsable[0].key);
     S.heartbeatId = setInterval(heartbeat, 60000);
-    loadHealthDashboard();
+    loadHealthFromCache();
     document.getElementById('help-btn').style.display = 'flex';
     setTimeout(applyDeepLink, 200);
   } else {
@@ -2228,17 +2228,23 @@ function showHelp() {
 }
 
 /* ── Health Dashboard ──────────────────────────────────────── */
-async function loadHealthDashboard() {
+function loadHealthFromCache() {
   const cached = cacheGet('_health');
   if (cached) {
     renderHealth(cached);
     updatePillsFromHealth(cached);
-    return;
   } else {
     document.getElementById('health-grid').innerHTML =
-      ('<div class="health-card"><div class="skeleton skel-block" style="height:60px"></div></div>').repeat(4);
+      '<div style="text-align:center;padding:var(--sp-4);color:var(--dim);font-size:var(--fs-sm)">'
+      + 'Browse entities below to populate counts, or <button class="btn btn-s btn-xs" onclick="loadHealthDashboard()" style="margin-left:4px">Load Overview</button></div>';
     document.getElementById('health-panel').style.display = 'block';
   }
+}
+
+async function loadHealthDashboard() {
+  document.getElementById('health-grid').innerHTML =
+    ('<div class="health-card"><div class="skeleton skel-block" style="height:60px"></div></div>').repeat(4);
+  document.getElementById('health-panel').style.display = 'block';
   showBanner('Loading tenant overview...');
   const hStart = Date.now();
   const hTimer = setInterval(() => { updateBanner('Loading tenant overview... ' + Math.round((Date.now()-hStart)/1000) + 's'); }, 1000);
