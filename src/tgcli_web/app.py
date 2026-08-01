@@ -1,0 +1,1589 @@
+"""Twingate Web UI (tgcli-web-py).
+
+Single-file FastAPI app with embedded HTML/CSS/JS. Reuses the tgcli
+package's TwingateClient, SessionManager, and GraphQL queries directly.
+
+Launch via:
+    tgcli-web serve          # installed entry point
+    python -m tgcli_web      # module
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import uuid
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, AsyncGenerator
+
+from fastapi import FastAPI, File, Query, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+
+from tgcli import VERSION
+from tgcli.client.client import TwingateClient
+from tgcli.client.exceptions import TwingateAPIError, TwingateAuthError
+from tgcli.client.session import SessionManager
+from tgcli.queries import accounts as acc_q
+from tgcli.queries import connectors as conn_q
+from tgcli.queries import devices as dev_q
+from tgcli.queries import dnssec as dns_q
+from tgcli.queries import groups as grp_q
+from tgcli.queries import networks as net_q
+from tgcli.queries import policies as pol_q
+from tgcli.queries import resources as res_q
+from tgcli.queries import users as usr_q
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Entity registry — add one line here when the CLI gains a new entity type
+# ---------------------------------------------------------------------------
+
+@dataclass
+class EntityDef:
+    key: str
+    label: str
+    query: str
+    data_key: str
+    paginated: bool = True
+    importable: bool = False
+    import_order: int = 99
+    reason: str = ""
+
+
+# The upstream LIST_ACCOUNTS query hardcodes after:null so it can't paginate.
+_LIST_ACCOUNTS_PAGINATED = """
+query listServiceAccounts($cursor: String!) {
+  serviceAccounts(after: $cursor, first: null) {
+    pageInfo { endCursor hasNextPage }
+    edges { node {
+      id name createdAt updatedAt
+      resources { edges { node { id name } } }
+      keys { edges { node { id name createdAt expiresAt revokedAt updatedAt status } } }
+    } }
+  }
+}
+"""
+
+EXPORT_REGISTRY: list[EntityDef] = [
+    EntityDef("remote_networks",  "Remote Networks",    net_q.LIST_NETWORKS,      "remoteNetworks",   importable=True, import_order=1),
+    EntityDef("connectors",       "Connectors",         conn_q.LIST_CONNECTORS,   "connectors",       importable=True, import_order=2),
+    EntityDef("groups",           "Groups",             grp_q.LIST_GROUPS,        "groups",           importable=True, import_order=3),
+    EntityDef("resources",        "Resources",          res_q.LIST_RESOURCES,     "resources",        importable=True, import_order=4),
+    EntityDef("service_accounts", "Service Accounts",   _LIST_ACCOUNTS_PAGINATED, "serviceAccounts",  importable=True, import_order=5),
+    EntityDef("users",            "Users",              usr_q.LIST_USERS,         "users",            importable=True, import_order=6),
+    EntityDef("security_policies","Security Policies",  pol_q.LIST_POLICIES,      "securityPolicies", reason="Read-only API"),
+    EntityDef("devices",          "Devices",            dev_q.LIST_DEVICES,       "devices",          reason="Devices self-register"),
+    EntityDef("serial_numbers",   "Serial Numbers",     dev_q.LIST_SERIAL_NUMBERS,"serialNumbers",    reason="Managed via device trust"),
+    EntityDef("dns_security",     "DNS Security",       dns_q.SHOW_DNS_PROFILE,   "",  paginated=False, reason="Separate config flow"),
+]
+
+ENTITY_MAP = {e.key: e for e in EXPORT_REGISTRY}
+
+BROWSE_HINTS: dict[str, list[str]] = {
+    "resources": ["name", "isActive", "address.value", "remoteNetwork.name", "alias", "routingMode"],
+    "connectors": ["name", "state", "hostname", "publicIP", "remoteNetwork.name"],
+    "groups": ["name", "type", "isActive", "users", "resources"],
+    "users": ["email", "firstName", "lastName", "role", "state"],
+    "devices": ["name", "osName", "user.email", "activeState", "isTrusted", "serialNumber"],
+    "remote_networks": ["name", "isActive", "connectors", "resources"],
+    "service_accounts": ["name", "keys", "resources"],
+    "security_policies": ["name", "policyType"],
+    "serial_numbers": ["serialNumber", "matchedDevices"],
+}
+
+
+# ---------------------------------------------------------------------------
+# In-memory state
+# ---------------------------------------------------------------------------
+
+_exports: dict[str, bytes] = {}
+_uploads: dict[str, dict] = {}
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_client(session: str) -> TwingateClient:
+    return TwingateClient(session)
+
+
+def _get_tenant(session: str) -> str:
+    try:
+        import keyring
+        return keyring.get_password("tgcli", f"{session}:tenant") or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _nodes(pages: list[list[dict]]) -> list[dict]:
+    return [edge["node"] for page in pages for edge in page]
+
+
+def _sse(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+_SKIP_KEYS = {"id", "createdAt", "updatedAt", "__typename"}
+
+
+def _flatten_node(node: dict) -> dict:
+    """Flatten a GraphQL node into a single-level dict for table display."""
+    flat: dict[str, Any] = {}
+    for key, val in node.items():
+        if key in _SKIP_KEYS:
+            continue
+        if val is None:
+            flat[key] = None
+        elif isinstance(val, dict):
+            if "edges" in val:
+                flat[key] = len(val["edges"])
+            elif "name" in val:
+                flat[f"{key}.name"] = val["name"]
+            elif "email" in val:
+                flat[f"{key}.email"] = val["email"]
+            elif "value" in val:
+                flat[f"{key}.value"] = val["value"]
+        elif isinstance(val, list):
+            if not val:
+                flat[key] = 0
+            elif isinstance(val[0], dict):
+                flat[key] = len(val)
+            else:
+                flat[key] = ", ".join(str(v) for v in val)
+        else:
+            flat[key] = val
+    return flat
+
+
+def _camel_to_title(s: str) -> str:
+    """Convert camelCase or dot.path key to a display label."""
+    if "." in s:
+        s = s.split(".")[0]
+    out: list[str] = []
+    for i, c in enumerate(s):
+        if c.isupper() and i > 0:
+            if s[i - 1].islower() or (i + 1 < len(s) and s[i + 1].islower()):
+                out.append(" ")
+        out.append(c)
+    return " ".join(w[0].upper() + w[1:] for w in "".join(out).split() if w)
+
+
+def _auto_columns(rows: list[dict], entity_key: str) -> list[dict]:
+    """Build column definitions from data, optionally ordered by BROWSE_HINTS."""
+    if not rows:
+        return []
+    all_keys: set[str] = set()
+    for row in rows[:10]:
+        all_keys.update(row.keys())
+
+    hints = BROWSE_HINTS.get(entity_key)
+    if hints:
+        ordered = [k for k in hints if k in all_keys]
+        for k in rows[0].keys():
+            if k not in ordered:
+                ordered.append(k)
+    else:
+        ordered = list(rows[0].keys())
+
+    return [{"key": k, "label": _camel_to_title(k)} for k in ordered]
+
+
+def _phase_actions(data: dict, entity_key: str) -> tuple:
+    """Extract skip_ids, rename_ids, and target_id map from stored diff/actions."""
+    actions = data.get("_actions", {}).get(entity_key, {})
+    skip_ids = {sid for sid, act in actions.items() if act == "skip"}
+    rename_ids = {sid for sid, act in actions.items() if act == "add_as_new"}
+    diff_ents = data.get("_diff", {}).get("entities", {}).get(entity_key, {})
+    skip_map: dict[str, str] = {}
+    for item in diff_ents.get("changed", []) + diff_ents.get("unchanged", []):
+        sid = item.get("source_id")
+        if sid:
+            skip_map[sid] = item.get("target_id", "")
+    return skip_ids, rename_ids, skip_map
+
+
+# ---------------------------------------------------------------------------
+# FastAPI app
+# ---------------------------------------------------------------------------
+
+app = FastAPI(title="Twingate Export/Import", docs_url=None, redoc_url=None)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return HTMLResponse(HTML_CONTENT)
+
+
+@app.get("/api/capabilities")
+async def capabilities():
+    exportable, importable, reference, browsable = [], [], [], []
+    for e in EXPORT_REGISTRY:
+        entry = {"key": e.key, "label": e.label}
+        exportable.append(entry)
+        if e.paginated:
+            browsable.append(entry)
+        if e.importable:
+            importable.append(entry)
+        else:
+            reference.append({**entry, "reason": e.reason})
+    return {"exportable": exportable, "importable": importable, "reference_only": reference, "browsable": browsable}
+
+
+@app.get("/api/sessions")
+async def list_sessions():
+    return [{"name": s, "tenant": _get_tenant(s)} for s in SessionManager.list_sessions()]
+
+
+@app.post("/api/sessions/create")
+async def create_session(body: dict):
+    tenant = body.get("tenant", "").strip()
+    token = body.get("token", "").strip()
+    name = body.get("name", "").strip()
+    if not tenant or not token:
+        return JSONResponse({"error": "Tenant and API key required"}, status_code=400)
+    if not name:
+        name = tenant.capitalize()
+    existing = SessionManager.list_sessions()
+    if name in existing:
+        base, i = name, 2
+        while name in existing:
+            name = f"{base}-{i}"
+            i += 1
+    client = TwingateClient("")
+    client._token = token
+    client._url = f"https://{tenant}.twingate.com/api/graphql/"
+    try:
+        await asyncio.to_thread(client.execute, pol_q.LIST_POLICIES, {"cursor": "0"})
+    except (TwingateAuthError, TwingateAPIError, Exception) as exc:
+        return JSONResponse({"error": f"Credentials invalid: {exc}"}, status_code=401)
+    await asyncio.to_thread(SessionManager.store, name, tenant, token)
+    return {"ok": True, "name": name, "tenant": tenant}
+
+
+@app.delete("/api/sessions/{name}")
+async def delete_session(name: str):
+    await asyncio.to_thread(SessionManager.delete, name)
+    return {"ok": True}
+
+
+@app.post("/api/test-session")
+async def test_session(body: dict):
+    session = body.get("session", "").strip()
+    if not session:
+        return JSONResponse({"error": "Session name required"}, status_code=400)
+    client = _make_client(session)
+    try:
+        await asyncio.to_thread(client.execute, pol_q.LIST_POLICIES, {"cursor": "0"})
+    except (TwingateAuthError, TwingateAPIError, Exception) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    return {"ok": True, "tenant": _get_tenant(session)}
+
+
+@app.get("/api/browse/{entity_key}")
+async def browse_entity(entity_key: str, session: str = Query(...)):
+    entity = ENTITY_MAP.get(entity_key)
+    if not entity:
+        return JSONResponse({"error": f"Unknown entity: {entity_key}"}, status_code=404)
+    if not entity.paginated:
+        return JSONResponse({"error": f"{entity.label} is not browsable"}, status_code=400)
+    client = _make_client(session)
+    try:
+        pages = await asyncio.to_thread(
+            client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
+        raw = _nodes(pages)
+    except (TwingateAuthError, TwingateAPIError, Exception) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+    rows = [_flatten_node(n) for n in raw]
+    columns = _auto_columns(rows, entity_key)
+    return {"entity": entity_key, "label": entity.label, "columns": columns, "rows": rows, "count": len(rows)}
+
+
+@app.get("/api/export/stream")
+async def export_stream(session: str = Query(...)):
+    return StreamingResponse(
+        _export_gen(session), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/export/download/{export_id}")
+async def export_download(export_id: str):
+    data = _exports.pop(export_id, None)
+    if not data:
+        return JSONResponse({"error": "Export not found or already downloaded"}, status_code=404)
+    return Response(content=data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="twingate_export_{export_id[:8]}.zip"'})
+
+
+@app.post("/api/import/upload")
+async def import_upload(file: UploadFile = File(...)):
+    content = await file.read()
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            if "manifest.json" not in zf.namelist():
+                return JSONResponse({"error": "Invalid export — missing manifest.json"}, status_code=400)
+            parsed: dict[str, Any] = {"manifest": json.loads(zf.read("manifest.json"))}
+            for name in zf.namelist():
+                if name != "manifest.json":
+                    parsed[name.replace(".json", "")] = json.loads(zf.read(name))
+    except zipfile.BadZipFile:
+        return JSONResponse({"error": "Invalid ZIP file"}, status_code=400)
+    except json.JSONDecodeError as exc:
+        return JSONResponse({"error": f"Bad JSON in archive: {exc}"}, status_code=400)
+
+    fid = uuid.uuid4().hex
+    _uploads[fid] = parsed
+    importable, reference = [], []
+    for e in EXPORT_REGISTRY:
+        if e.key not in parsed:
+            continue
+        count = len(parsed[e.key]) if isinstance(parsed[e.key], list) else 1
+        entry = {"key": e.key, "label": e.label, "count": count}
+        (importable if e.importable else reference).append({**entry, **({"reason": e.reason} if not e.importable else {})})
+    return {"file_id": fid, "manifest": parsed["manifest"],
+            "preview": {"importable": importable, "reference_only": reference}}
+
+
+@app.post("/api/import/diff")
+async def import_diff(body: dict):
+    file_id = body.get("file_id", "")
+    session = body.get("session", "")
+    data = _uploads.get(file_id)
+    if not data:
+        return JSONResponse({"error": "Upload not found"}, status_code=404)
+    client = _make_client(session)
+    result: dict[str, Any] = {}
+    for entity in EXPORT_REGISTRY:
+        if not entity.importable or entity.key not in data:
+            continue
+        source_nodes = data[entity.key]
+        if not isinstance(source_nodes, list) or not source_nodes:
+            continue
+        try:
+            target_pages = await asyncio.to_thread(
+                client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
+            target_nodes = _nodes(target_pages)
+        except Exception:
+            target_nodes = []
+        match_key = "email" if "email" in source_nodes[0] else "name"
+        target_map = {n.get(match_key): n for n in target_nodes if n.get(match_key)}
+        new_items, unchanged, changed = [], [], []
+        for sn in source_nodes:
+            mk = sn.get(match_key)
+            if not mk:
+                continue
+            if entity.key == "groups" and sn.get("type") in ("SYSTEM", "SYNCED"):
+                continue
+            if entity.key == "users" and sn.get("state") == "DISABLED":
+                continue
+            if mk not in target_map:
+                new_items.append({"match": mk, "source_id": sn.get("id")})
+            else:
+                tn = target_map[mk]
+                sf, tf = _flatten_node(sn), _flatten_node(tn)
+                diffs = []
+                for k in sf:
+                    if isinstance(sf[k], (int, float)) or k == match_key:
+                        continue
+                    if sf.get(k) != tf.get(k):
+                        diffs.append({"field": k, "source": sf[k], "target": tf[k]})
+                if diffs:
+                    changed.append({"match": mk, "source_id": sn.get("id"),
+                                    "target_id": tn.get("id"), "diffs": diffs, "action": "skip"})
+                else:
+                    unchanged.append({"match": mk, "source_id": sn.get("id"), "target_id": tn.get("id")})
+        if new_items or unchanged or changed:
+            result[entity.key] = {"label": entity.label, "new": new_items,
+                                  "unchanged": unchanged, "changed": changed}
+    total = lambda cat: sum(len(v[cat]) for v in result.values())
+    diff_result = {"entities": result, "summary": {"new": total("new"),
+                   "unchanged": total("unchanged"), "changed": total("changed")}}
+    _uploads[file_id]["_diff"] = diff_result
+    return diff_result
+
+
+@app.post("/api/import/actions")
+async def set_import_actions(body: dict):
+    file_id = body.get("file_id", "")
+    actions = body.get("actions", {})
+    if file_id not in _uploads:
+        return JSONResponse({"error": "Upload not found"}, status_code=404)
+    _uploads[file_id]["_actions"] = actions
+    return {"ok": True}
+
+
+@app.get("/api/health")
+async def health(session: str = Query(...)):
+    client = _make_client(session)
+    try:
+        await asyncio.to_thread(client.execute, pol_q.LIST_POLICIES, {"cursor": "0"})
+        return {"ok": True}
+    except Exception:
+        return JSONResponse({"ok": False}, status_code=401)
+
+
+@app.get("/api/import/stream")
+async def import_stream(file_id: str = Query(...), session: str = Query(...)):
+    if file_id not in _uploads:
+        async def err():
+            yield _sse({"type": "error", "message": "Upload not found"})
+        return StreamingResponse(err(), media_type="text/event-stream")
+    return StreamingResponse(
+        _import_gen(file_id, session), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Export generator
+# ---------------------------------------------------------------------------
+
+async def _export_gen(session: str) -> AsyncGenerator[str, None]:
+    client = _make_client(session)
+    tenant = _get_tenant(session)
+    export_data: dict[str, Any] = {}
+    entity_status: dict[str, dict] = {}
+
+    yield _sse({"type": "start", "tenant": tenant})
+
+    for entity in EXPORT_REGISTRY:
+        yield _sse({"type": "progress", "entity": entity.key, "label": entity.label, "status": "exporting"})
+        try:
+            if entity.paginated:
+                pages = await asyncio.to_thread(
+                    client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
+                nodes = _nodes(pages)
+            else:
+                result = await asyncio.to_thread(client.execute, entity.query, None)
+                nodes = result.get("data", {}).get("dnsFilteringProfile", {})
+
+            export_data[entity.key] = nodes
+            count = len(nodes) if isinstance(nodes, list) else 1
+            entity_status[entity.key] = {"count": count, "status": "ok"}
+            yield _sse({"type": "progress", "entity": entity.key, "status": "done", "count": count})
+        except Exception as exc:
+            logger.exception("Export error: %s", entity.key)
+            export_data[entity.key] = []
+            entity_status[entity.key] = {"count": 0, "status": "error", "error": str(exc)}
+            yield _sse({"type": "progress", "entity": entity.key, "status": "error", "message": str(exc)})
+
+    manifest = {
+        "version": "1.0", "tgcli_version": VERSION, "tenant": tenant,
+        "exported_at": datetime.now(timezone.utc).isoformat(), "entities": entity_status,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest, indent=2))
+        for key, data in export_data.items():
+            zf.writestr(f"{key}.json", json.dumps(data, indent=2, default=str))
+
+    eid = uuid.uuid4().hex
+    _exports[eid] = buf.getvalue()
+    total = sum(s["count"] for s in entity_status.values())
+    yield _sse({"type": "complete", "export_id": eid, "total_entities": total,
+                "size_bytes": len(_exports[eid]), "tenant": tenant})
+
+
+# ---------------------------------------------------------------------------
+# Import generator
+# ---------------------------------------------------------------------------
+
+async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
+    data = _uploads.get(file_id)
+    if not data:
+        yield _sse({"type": "error", "message": "Upload not found"})
+        return
+
+    client = _make_client(session)
+    tenant = _get_tenant(session)
+    source_tenant = data.get("manifest", {}).get("tenant", "unknown")
+
+    id_map: dict[str, dict[str, str]] = {
+        "remote_networks": {}, "connectors": {}, "groups": {},
+        "resources": {}, "service_accounts": {}, "users": {}, "policies": {},
+    }
+    summary: dict[str, dict[str, int]] = {}
+
+    yield _sse({"type": "start", "tenant": tenant, "source": source_tenant})
+
+    # ── Phase 0: Policy mapping ───────────────────────────────────────
+    yield _sse({"type": "phase", "phase": "policies", "label": "Mapping Security Policies", "status": "started"})
+    default_policy_id = None
+    try:
+        target_pols = _nodes(await asyncio.to_thread(
+            client.paginate, pol_q.LIST_POLICIES, lambda c: {"cursor": c}, "securityPolicies"))
+        pol_by_name = {p["name"]: p["id"] for p in target_pols}
+        default_policy_id = target_pols[0]["id"] if target_pols else None
+        for sp in data.get("security_policies", []):
+            if sp["name"] in pol_by_name:
+                id_map["policies"][sp["id"]] = pol_by_name[sp["name"]]
+        yield _sse({"type": "phase", "phase": "policies", "status": "done",
+                     "mapped": len(id_map["policies"]), "total": len(data.get("security_policies", []))})
+    except Exception as exc:
+        yield _sse({"type": "phase", "phase": "policies", "status": "error", "message": str(exc)})
+
+    def _pol(old_id):
+        if old_id and old_id in id_map["policies"]:
+            return id_map["policies"][old_id]
+        return default_policy_id
+
+    # ── Phase 1: Remote Networks ──────────────────────────────────────
+    networks = data.get("remote_networks", [])
+    yield _sse({"type": "phase", "phase": "remote_networks", "label": "Remote Networks", "status": "started", "total": len(networks)})
+    cr = sk = er = 0
+    try:
+        existing = {n["name"]: n["id"] for n in _nodes(await asyncio.to_thread(
+            client.paginate, net_q.LIST_NETWORKS, lambda c: {"cursor": c}, "remoteNetworks"))}
+    except Exception:
+        existing = {}
+
+    act_skip, act_new, act_map = _phase_actions(data, "remote_networks")
+    for i, net in enumerate(networks):
+        name = net["name"]
+        sid = net.get("id", "")
+        if sid in act_skip:
+            tid = act_map.get(sid) or existing.get(name)
+            if tid:
+                id_map["remote_networks"][sid] = tid
+            sk += 1
+            yield _sse({"type": "item", "phase": "remote_networks", "name": name, "index": i+1, "total": len(networks), "status": "skipped", "reason": "Diff review"})
+            continue
+        if sid in act_new:
+            name = "CLI_" + name
+        elif name in existing:
+            id_map["remote_networks"][sid] = existing[name]
+            sk += 1
+            yield _sse({"type": "item", "phase": "remote_networks", "name": name, "index": i+1, "total": len(networks), "status": "skipped", "reason": "Already exists"})
+            continue
+        try:
+            res = await asyncio.to_thread(client.execute, net_q.CREATE_NETWORK,
+                {"name": name, "location": "OTHER", "isactive": True})
+            nid = res["data"]["remoteNetworkCreate"]["entity"]["id"]
+            id_map["remote_networks"][sid] = nid
+            existing[name] = nid
+            cr += 1
+            yield _sse({"type": "item", "phase": "remote_networks", "name": name, "index": i+1, "total": len(networks), "status": "created"})
+        except Exception as exc:
+            er += 1
+            yield _sse({"type": "item", "phase": "remote_networks", "name": name, "index": i+1, "total": len(networks), "status": "error", "message": str(exc)})
+    summary["remote_networks"] = {"created": cr, "skipped": sk, "errors": er}
+    yield _sse({"type": "phase", "phase": "remote_networks", "status": "done", **summary["remote_networks"]})
+
+    # ── Phase 2: Connectors ───────────────────────────────────────────
+    connectors = data.get("connectors", [])
+    yield _sse({"type": "phase", "phase": "connectors", "label": "Connectors", "status": "started", "total": len(connectors)})
+    cr = sk = er = 0
+    act_skip, act_new, act_map = _phase_actions(data, "connectors")
+    for i, conn in enumerate(connectors):
+        name = conn["name"]
+        sid = conn.get("id", "")
+        if sid in act_skip:
+            tid = act_map.get(sid)
+            if tid:
+                id_map["connectors"][sid] = tid
+            sk += 1
+            yield _sse({"type": "item", "phase": "connectors", "name": name, "index": i+1, "total": len(connectors), "status": "skipped", "reason": "Diff review"})
+            continue
+        if sid in act_new:
+            name = "CLI_" + name
+        old_nid = (conn.get("remoteNetwork") or {}).get("id")
+        new_nid = id_map["remote_networks"].get(old_nid) if old_nid else None
+        if not new_nid:
+            sk += 1
+            yield _sse({"type": "item", "phase": "connectors", "name": name, "index": i+1, "total": len(connectors), "status": "skipped", "reason": "Network not mapped"})
+            continue
+        try:
+            res = await asyncio.to_thread(client.execute, conn_q.CREATE_CONNECTOR,
+                {"connName": name, "remoteNetworkID": new_nid,
+                 "statNotifications": conn.get("hasStatusNotificationsEnabled", False)})
+            nid = res["data"]["connectorCreate"]["entity"]["id"]
+            id_map["connectors"][sid] = nid
+            cr += 1
+            yield _sse({"type": "item", "phase": "connectors", "name": name, "index": i+1, "total": len(connectors), "status": "created"})
+        except Exception as exc:
+            er += 1
+            yield _sse({"type": "item", "phase": "connectors", "name": name, "index": i+1, "total": len(connectors), "status": "error", "message": str(exc)})
+    summary["connectors"] = {"created": cr, "skipped": sk, "errors": er}
+    yield _sse({"type": "phase", "phase": "connectors", "status": "done", **summary["connectors"]})
+
+    # ── Phase 3: Groups ───────────────────────────────────────────────
+    groups = data.get("groups", [])
+    yield _sse({"type": "phase", "phase": "groups", "label": "Groups", "status": "started", "total": len(groups)})
+    cr = sk = er = 0
+    try:
+        existing_grps = {g["name"]: g["id"] for g in _nodes(await asyncio.to_thread(
+            client.paginate, grp_q.LIST_GROUPS, lambda c: {"cursor": c}, "groups"))}
+    except Exception:
+        existing_grps = {}
+
+    for grp in groups:
+        if grp.get("type") in ("SYSTEM", "SYNCED") and grp["name"] in existing_grps:
+            id_map["groups"][grp["id"]] = existing_grps[grp["name"]]
+
+    act_skip, act_new, act_map = _phase_actions(data, "groups")
+    for i, grp in enumerate(groups):
+        name, gtype = grp["name"], grp.get("type", "MANUAL")
+        sid = grp.get("id", "")
+        if gtype in ("SYSTEM", "SYNCED"):
+            sk += 1
+            yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "skipped", "reason": f"{gtype} group"})
+            continue
+        if sid in act_skip:
+            tid = act_map.get(sid) or existing_grps.get(name)
+            if tid:
+                id_map["groups"][sid] = tid
+            sk += 1
+            yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "skipped", "reason": "Diff review"})
+            continue
+        if sid in act_new:
+            name = "CLI_" + name
+        elif name in existing_grps:
+            id_map["groups"][sid] = existing_grps[name]
+            sk += 1
+            yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "skipped", "reason": "Already exists"})
+            continue
+        try:
+            res = await asyncio.to_thread(client.execute, grp_q.CREATE_GROUP, {"groupName": name})
+            cr_result = res["data"]["groupCreate"]
+            if cr_result.get("ok"):
+                nid = cr_result["entity"]["id"]
+                id_map["groups"][grp["id"]] = nid
+                existing_grps[name] = nid
+                cr += 1
+                yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "created"})
+            else:
+                er += 1
+                yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "error", "message": cr_result.get("error", "")})
+        except Exception as exc:
+            er += 1
+            yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "error", "message": str(exc)})
+    summary["groups"] = {"created": cr, "skipped": sk, "errors": er}
+    yield _sse({"type": "phase", "phase": "groups", "status": "done", **summary["groups"]})
+
+    # ── Phase 4: Resources ────────────────────────────────────────────
+    resources = data.get("resources", [])
+    yield _sse({"type": "phase", "phase": "resources", "label": "Resources", "status": "started", "total": len(resources)})
+    cr = sk = er = 0
+    exported_group_ids = {g["id"] for g in groups}
+
+    act_skip, act_new, act_map = _phase_actions(data, "resources")
+    if not default_policy_id:
+        yield _sse({"type": "phase", "phase": "resources", "status": "error", "message": "No security policies in target tenant"})
+    else:
+        for i, r in enumerate(resources):
+            name = r["name"]
+            sid = r.get("id", "")
+            if sid in act_skip:
+                tid = act_map.get(sid)
+                if tid:
+                    id_map["resources"][sid] = tid
+                sk += 1
+                yield _sse({"type": "item", "phase": "resources", "name": name, "index": i+1, "total": len(resources), "status": "skipped", "reason": "Diff review"})
+                continue
+            if sid in act_new:
+                name = "CLI_" + name
+            new_nid = id_map["remote_networks"].get((r.get("remoteNetwork") or {}).get("id"))
+            if not new_nid:
+                er += 1
+                yield _sse({"type": "item", "phase": "resources", "name": name, "index": i+1, "total": len(resources), "status": "error", "message": "Network not mapped"})
+                continue
+
+            gids = []
+            for edge in (r.get("access") or {}).get("edges", []):
+                oid = (edge.get("node") or {}).get("id")
+                if oid and oid in exported_group_ids:
+                    mapped = id_map["groups"].get(oid)
+                    if mapped:
+                        gids.append(mapped)
+
+            pid = _pol((r.get("securityPolicy") or {}).get("id"))
+            protocols = r.get("protocols") or {
+                "allowIcmp": True,
+                "tcp": {"policy": "ALLOW_ALL", "ports": []},
+                "udp": {"policy": "ALLOW_ALL", "ports": []},
+            }
+
+            variables: dict[str, Any] = {
+                "name": name,
+                "address": (r.get("address") or {}).get("value", name),
+                "remoteNetworkId": new_nid,
+                "groupIds": gids or None,
+                "protocols": protocols,
+                "securityPolicyId": pid,
+                "isVisible": r.get("isVisible", True),
+            }
+            if r.get("alias"):
+                variables["alias"] = r["alias"]
+            if r.get("routingMode"):
+                variables["routingMode"] = r["routingMode"]
+
+            try:
+                res = await asyncio.to_thread(client.execute, res_q.CREATE_RESOURCE, variables)
+                cr_result = res["data"]["resourceCreate"]
+                if cr_result.get("ok"):
+                    id_map["resources"][r["id"]] = cr_result["entity"]["id"]
+                    cr += 1
+                    yield _sse({"type": "item", "phase": "resources", "name": name, "index": i+1, "total": len(resources), "status": "created"})
+                else:
+                    er += 1
+                    yield _sse({"type": "item", "phase": "resources", "name": name, "index": i+1, "total": len(resources), "status": "error", "message": cr_result.get("error", "")})
+            except Exception as exc:
+                er += 1
+                yield _sse({"type": "item", "phase": "resources", "name": name, "index": i+1, "total": len(resources), "status": "error", "message": str(exc)})
+
+    summary["resources"] = {"created": cr, "skipped": sk, "errors": er}
+    yield _sse({"type": "phase", "phase": "resources", "status": "done", **summary["resources"]})
+
+    # ── Phase 5: Service Accounts ─────────────────────────────────────
+    accounts = data.get("service_accounts", [])
+    yield _sse({"type": "phase", "phase": "service_accounts", "label": "Service Accounts", "status": "started", "total": len(accounts)})
+    cr = sk = er = 0
+    act_skip, act_new, act_map = _phase_actions(data, "service_accounts")
+    for i, acct in enumerate(accounts):
+        name = acct["name"]
+        sid = acct.get("id", "")
+        if sid in act_skip:
+            tid = act_map.get(sid)
+            if tid:
+                id_map["service_accounts"][sid] = tid
+            sk += 1
+            yield _sse({"type": "item", "phase": "service_accounts", "name": name, "index": i+1, "total": len(accounts), "status": "skipped", "reason": "Diff review"})
+            continue
+        if sid in act_new:
+            name = "CLI_" + name
+        rids = [id_map["resources"][e["node"]["id"]]
+                for e in (acct.get("resources") or {}).get("edges", [])
+                if e["node"]["id"] in id_map["resources"]]
+        try:
+            res = await asyncio.to_thread(client.execute, acc_q.CREATE_ACCOUNT,
+                {"name": name, "resourceIds": rids or None})
+            cr_result = res["data"]["serviceAccountCreate"]
+            if cr_result.get("ok"):
+                id_map["service_accounts"][acct["id"]] = cr_result["entity"]["id"]
+                cr += 1
+                yield _sse({"type": "item", "phase": "service_accounts", "name": name, "index": i+1, "total": len(accounts), "status": "created"})
+            else:
+                er += 1
+                yield _sse({"type": "item", "phase": "service_accounts", "name": name, "index": i+1, "total": len(accounts), "status": "error", "message": cr_result.get("error", "")})
+        except Exception as exc:
+            er += 1
+            yield _sse({"type": "item", "phase": "service_accounts", "name": name, "index": i+1, "total": len(accounts), "status": "error", "message": str(exc)})
+    summary["service_accounts"] = {"created": cr, "skipped": sk, "errors": er}
+    yield _sse({"type": "phase", "phase": "service_accounts", "status": "done", **summary["service_accounts"]})
+
+    # ── Phase 6: Users ────────────────────────────────────────────────
+    users = data.get("users", [])
+    yield _sse({"type": "phase", "phase": "users", "label": "Users", "status": "started", "total": len(users)})
+    cr = sk = er = 0
+    try:
+        existing_users = {u["email"]: u["id"] for u in _nodes(await asyncio.to_thread(
+            client.paginate, usr_q.LIST_USERS, lambda c: {"cursor": c}, "users"))}
+    except Exception:
+        existing_users = {}
+
+    act_skip, _, act_map = _phase_actions(data, "users")
+    for i, user in enumerate(users):
+        email = user.get("email", "")
+        display = f"{user.get('firstName', '')} {user.get('lastName', '')}".strip() or email
+        sid = user.get("id", "")
+        if sid in act_skip:
+            tid = act_map.get(sid) or existing_users.get(email)
+            if tid:
+                id_map["users"][sid] = tid
+            sk += 1
+            yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "skipped", "reason": "Diff review"})
+            continue
+        if user.get("state") == "DISABLED":
+            sk += 1
+            yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "skipped", "reason": "Disabled"})
+            continue
+        if email in existing_users:
+            id_map["users"][user["id"]] = existing_users[email]
+            sk += 1
+            yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "skipped", "reason": "Already exists"})
+            continue
+        try:
+            res = await asyncio.to_thread(client.execute, usr_q.CREATE_USER, {
+                "email": email, "firstname": user.get("firstName", ""),
+                "lastname": user.get("lastName", ""),
+                "userRole": user.get("role", "MEMBER"),
+                "shouldsendinvite": False,
+            })
+            cr_result = res["data"]["userCreate"]
+            if cr_result.get("ok"):
+                id_map["users"][user["id"]] = cr_result["entity"]["id"]
+                cr += 1
+                yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "created"})
+            else:
+                er += 1
+                yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "error", "message": cr_result.get("error", "")})
+        except Exception as exc:
+            er += 1
+            yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "error", "message": str(exc)})
+    summary["users"] = {"created": cr, "skipped": sk, "errors": er}
+    yield _sse({"type": "phase", "phase": "users", "status": "done", **summary["users"]})
+
+    # ── Phase 7: Group memberships ────────────────────────────────────
+    yield _sse({"type": "phase", "phase": "memberships", "label": "Group Memberships", "status": "started"})
+    binds = bind_err = 0
+    for grp in groups:
+        new_gid = id_map["groups"].get(grp["id"])
+        if not new_gid or grp.get("type") in ("SYSTEM", "SYNCED"):
+            continue
+        uids = [id_map["users"][e["node"]["id"]]
+                for e in (grp.get("users") or {}).get("edges", [])
+                if e["node"]["id"] in id_map["users"]]
+        if not uids:
+            continue
+        for start in range(0, len(uids), 200):
+            batch = uids[start:start + 200]
+            try:
+                await asyncio.to_thread(client.execute, grp_q.ADD_USERS_TO_GROUP,
+                    {"groupID": new_gid, "userIDS": batch})
+                binds += len(batch)
+            except Exception as exc:
+                bind_err += len(batch)
+                yield _sse({"type": "item", "phase": "memberships", "name": grp["name"], "status": "error", "message": str(exc)})
+    summary["memberships"] = {"created": binds, "errors": bind_err}
+    yield _sse({"type": "phase", "phase": "memberships", "status": "done", **summary["memberships"]})
+
+    _uploads.pop(file_id, None)
+    yield _sse({"type": "complete", "summary": summary})
+
+
+# ---------------------------------------------------------------------------
+# Embedded frontend
+# ---------------------------------------------------------------------------
+
+HTML_CONTENT = """\
+<title>Twingate Console</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect fill='%2310b981' rx='6' width='32' height='32'/><text x='16' y='22' text-anchor='middle' fill='%23080c15' font-family='monospace' font-weight='bold' font-size='13'>TG</text></svg>">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+/* ── Reset + Variables ─────────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg: #080c15; --surface: #0e1525; --elevated: #162036; --input: #0a1020;
+  --border: #1a2a45; --border2: #253a5c;
+  --text: #b8c5da; --bright: #e8edf5; --dim: #6b7fa0;
+  --accent: #10b981; --accent2: #34d399; --accent-bg: rgba(16,185,129,.08);
+  --err: #f43f5e; --err-bg: rgba(244,63,94,.08);
+  --warn: #f59e0b; --warn-bg: rgba(245,158,11,.08);
+  --info: #3b82f6;
+  --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --mono: 'SF Mono', 'Cascadia Code', 'Fira Code', Menlo, Monaco, 'Courier New', monospace;
+  --r: 8px; --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px;
+  --shadow: 0 2px 12px rgba(0,0,0,.25);
+}
+[data-theme="light"] {
+  --bg: #f4f5f7; --surface: #fff; --elevated: #f0f1f3; --input: #fff;
+  --border: #d4d8e0; --border2: #b0b8c8;
+  --text: #3a4252; --bright: #1a1e2a; --dim: #6b7280;
+  --accent-bg: rgba(16,185,129,.06); --err-bg: rgba(244,63,94,.06);
+  --warn-bg: rgba(245,158,11,.06);
+  --shadow: 0 2px 12px rgba(0,0,0,.08);
+}
+[data-theme="accessible"] {
+  --bg: #000; --surface: #111; --elevated: #222; --input: #111;
+  --border: #555; --border2: #777;
+  --text: #eee; --bright: #fff; --dim: #bbb;
+  --accent: #2ee8a5; --accent2: #5ff5c0; --accent-bg: rgba(46,232,165,.1);
+  --err: #ff6b81; --err-bg: rgba(255,107,129,.1);
+  --warn: #ffd166; --warn-bg: rgba(255,209,102,.1);
+  --shadow: 0 2px 12px rgba(0,0,0,.5);
+}
+
+/* ── Base ──────────────────────────────────────────────────── */
+body {
+  font-family: var(--sans); background: var(--bg); color: var(--text);
+  min-height: 100vh; line-height: 1.5; font-size: 13px;
+  background-image: radial-gradient(rgba(128,128,128,.03) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* ── Header ───────────────────────────────────────────────── */
+header { border-bottom: 1px solid var(--border); padding: 12px 0; background: var(--surface); }
+.hdr { max-width: 960px; margin: 0 auto; padding: 0 var(--sp-5); display: flex; justify-content: space-between; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+.logo { display: flex; align-items: center; gap: var(--sp-3); }
+.logo-mark { background: var(--accent); color: #000; font-family: var(--mono); font-weight: 800; font-size: 12px; padding: 4px 8px; border-radius: 4px; letter-spacing: .05em; }
+.logo-text { font-size: 12px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: var(--dim); }
+.hdr-right { display: flex; align-items: center; gap: var(--sp-3); }
+.hdr-status { display: flex; align-items: center; gap: var(--sp-2); font-family: var(--mono); font-size: 12px; color: var(--dim); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); transition: background .3s, box-shadow .3s; }
+.dot.on { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.theme-toggle { background: none; border: 1px solid var(--border); color: var(--dim); width: 28px; height: 28px; border-radius: 4px; cursor: pointer; font-size: 14px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; }
+.theme-toggle:hover { border-color: var(--border2); color: var(--text); }
+.btn-disc { background: none; border: 1px solid var(--border); color: var(--dim); padding: 3px 8px; border-radius: 3px; font-size: 10px; cursor: pointer; font-family: var(--sans); transition: border-color .2s, color .2s; letter-spacing: .04em; text-transform: uppercase; }
+.btn-disc:hover { border-color: var(--border2); color: var(--text); }
+
+/* ── Main + Panel ─────────────────────────────────────────── */
+main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: var(--sp-5); margin-bottom: var(--sp-4); box-shadow: var(--shadow); }
+
+/* ── Connection ───────────────────────────────────────────── */
+.conn-label { font-size: 11px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim); margin-bottom: var(--sp-2); }
+.sess-pills { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-4); }
+.sess-pill { background: var(--elevated); border: 1px solid var(--border); color: var(--text); padding: 6px 12px; border-radius: 16px; font-size: 12px; cursor: pointer; font-family: var(--sans); display: flex; align-items: center; gap: 6px; transition: border-color .2s, background .2s; }
+.sess-pill:hover { border-color: var(--accent); background: var(--accent-bg); }
+.sess-pill .tenant { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+.sess-pill .x { color: var(--dim); font-size: 14px; margin-left: 2px; cursor: pointer; line-height: 1; }
+.sess-pill .x:hover { color: var(--err); }
+.conn-sep { text-align: center; color: var(--dim); font-size: 11px; margin: var(--sp-3) 0; text-transform: uppercase; letter-spacing: .1em; }
+.conn-form { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
+.conn-form input { flex: 1; min-width: 140px; background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: 4px; font-family: var(--mono); font-size: 13px; transition: border-color .2s; }
+.conn-form input:focus { border-color: var(--accent); outline: 2px solid transparent; }
+.conn-form input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ── Buttons ──────────────────────────────────────────────── */
+.btn { border: none; padding: 10px 20px; border-radius: 6px; font-size: 13px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; cursor: pointer; font-family: var(--sans); transition: background .2s, box-shadow .2s, border-color .2s; }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn-p { background: var(--accent); color: #000; }
+.btn-p:hover:not(:disabled) { background: var(--accent2); box-shadow: 0 0 20px rgba(16,185,129,.2); }
+.btn-p:disabled { opacity: .35; cursor: not-allowed; }
+.btn-s { background: var(--elevated); color: var(--text); border: 1px solid var(--border); }
+.btn-s:hover { border-color: var(--border2); }
+.btn-d { background: var(--err); color: #fff; }
+.btn-xs { padding: 5px 10px; font-size: 11px; border-radius: 4px; }
+
+/* ── Entity Picker ────────────────────────────────────────── */
+.entity-picker { display: flex; flex-wrap: wrap; gap: 6px; }
+.entity-pill { background: var(--elevated); border: 1px solid var(--border); color: var(--dim); padding: 6px 12px; border-radius: 16px; font-size: 12px; cursor: pointer; font-family: var(--sans); transition: border-color .2s, color .2s, background .2s; }
+.entity-pill:hover { border-color: var(--border2); color: var(--text); }
+.entity-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.entity-pill.on { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+.entity-pill .badge { font-family: var(--mono); font-size: 10px; margin-left: 4px; opacity: .6; }
+
+/* ── Browse Toolbar ───────────────────────────────────────── */
+.browse-toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--sp-3); padding: 0 2px; gap: var(--sp-2); flex-wrap: wrap; }
+.browse-label { font-family: var(--mono); font-size: 13px; color: var(--dim); }
+.browse-label .ct { color: var(--accent); }
+.browse-right { display: flex; gap: var(--sp-2); align-items: center; }
+.search-input { background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 5px 10px; border-radius: 4px; font-family: var(--mono); font-size: 12px; width: 160px; transition: border-color .2s; }
+.search-input:focus { border-color: var(--accent); outline: none; }
+.search-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.search-input::placeholder { color: var(--dim); }
+
+/* ── Data Table ───────────────────────────────────────────── */
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r); }
+.data-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+.data-table th { background: var(--elevated); color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: .08em; padding: 8px 10px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--border); font-weight: 600; position: sticky; top: 0; }
+.data-table td { padding: 7px 10px; border-bottom: 1px solid rgba(128,128,128,.1); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.data-table tr:nth-child(even) { background: var(--accent-bg); }
+.data-table tr:hover { background: rgba(16,185,129,.05); }
+.data-table tr.hidden { display: none; }
+.v-state { font-size: 10px; padding: 2px 6px; border-radius: 3px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; display: inline-block; }
+.v-state.alive, .v-state.active { color: var(--accent); background: var(--accent-bg); }
+.v-state.dead, .v-state.disabled, .v-state.blocked { color: var(--err); background: var(--err-bg); }
+.v-state.pending, .v-state.other { color: var(--warn); background: var(--warn-bg); }
+.table-status { font-family: var(--mono); font-size: 11px; color: var(--dim); margin-top: var(--sp-2); padding: 0 2px; }
+
+/* ── Bulk Actions Bar ─────────────────────────────────────── */
+.bulk-bar { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-3); margin-top: var(--sp-4); padding: var(--sp-4) var(--sp-5); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); box-shadow: var(--shadow); flex-wrap: wrap; }
+.bulk-bar .btn { padding: 12px 24px; }
+
+/* ── Progress Rows ────────────────────────────────────────── */
+.erow { display: flex; align-items: center; padding: 10px 12px; border-bottom: 1px solid rgba(128,128,128,.1); font-family: var(--mono); font-size: 13px; }
+.erow:last-child { border-bottom: none; }
+.eicon { width: 20px; text-align: center; margin-right: 12px; font-size: 14px; }
+.eicon.p { color: var(--dim); } .eicon.a { color: var(--info); animation: pulse 1.2s ease-in-out infinite; }
+.eicon.d { color: var(--accent); } .eicon.e { color: var(--err); }
+.ename { flex: 1; } .ecount { color: var(--dim); min-width: 60px; text-align: right; font-size: 12px; }
+.ecount.d { color: var(--accent); } .ecount.e { color: var(--err); }
+.edetail { font-size: 11px; color: var(--dim); margin-left: 8px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ── Modal ─────────────────────────────────────────────────── */
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.6); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: 100; opacity: 0; transition: opacity .2s; pointer-events: none; }
+.modal.open { opacity: 1; pointer-events: auto; }
+.modal-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: var(--sp-5); max-width: 640px; width: 90%; max-height: 85vh; overflow-y: auto; box-shadow: var(--shadow); transform: scale(.95); transition: transform .2s; }
+.modal.open .modal-box { transform: scale(1); }
+.modal-box h3 { font-size: 15px; color: var(--bright); margin-bottom: var(--sp-4); }
+.modal-body { font-size: 13px; line-height: 1.6; margin-bottom: var(--sp-4); }
+.modal-body .w { color: var(--warn); font-weight: 600; margin-top: var(--sp-2); display: block; font-size: 13px; }
+.modal-acts { display: flex; justify-content: flex-end; gap: var(--sp-2); }
+.actions { text-align: center; padding: var(--sp-4) 0; }
+
+/* ── Diff Review ──────────────────────────────────────────── */
+.diff-section { margin-bottom: var(--sp-4); }
+.diff-label { font-size: 11px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim); margin-bottom: var(--sp-2); display: flex; align-items: center; gap: var(--sp-2); }
+.diff-label .count { font-family: var(--mono); }
+.diff-row { padding: var(--sp-2) var(--sp-3); border: 1px solid var(--border); border-radius: 4px; margin-bottom: var(--sp-1); font-family: var(--mono); font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: var(--sp-2); }
+.diff-row.new { border-left: 3px solid var(--accent); }
+.diff-row.changed { border-left: 3px solid var(--warn); }
+.diff-row.unchanged { border-left: 3px solid var(--dim); opacity: .6; }
+.diff-fields { font-size: 11px; color: var(--dim); margin-top: 2px; }
+.diff-fields .old { color: var(--err); text-decoration: line-through; }
+.diff-fields .new-val { color: var(--accent); }
+.diff-action { font-size: 11px; }
+.diff-action select { background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 3px 6px; border-radius: 3px; font-family: var(--mono); font-size: 11px; }
+
+/* ── Import extras ────────────────────────────────────────── */
+.drop { border: 2px dashed var(--border); border-radius: var(--r); padding: 48px 24px; text-align: center; cursor: pointer; transition: border-color .3s, background .3s; }
+.drop:hover, .drop.over { border-color: var(--accent); background: var(--accent-bg); }
+.drop-icon { font-size: 28px; margin-bottom: 10px; color: var(--dim); }
+.drop-text { color: var(--dim); font-size: 14px; }
+.done-panel { text-align: center; padding: var(--sp-5); }
+.done-stats { display: flex; justify-content: center; gap: var(--sp-6); margin-bottom: 20px; font-family: var(--mono); }
+.stat-box { text-align: center; }
+.stat-val { font-size: 20px; font-weight: 700; color: var(--accent); }
+.stat-lbl { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .08em; margin-top: var(--sp-1); }
+.sum-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin: var(--sp-4) 0; }
+.sum-card { background: var(--elevated); border: 1px solid var(--border); border-radius: 6px; padding: 12px; font-family: var(--mono); font-size: 12px; }
+.sum-card .sl { color: var(--dim); margin-bottom: 6px; font-size: 10px; text-transform: uppercase; letter-spacing: .08em; }
+.sum-card .sr { display: flex; justify-content: space-between; padding: 2px 0; }
+.vc { color: var(--accent); } .vs { color: var(--warn); } .ve { color: var(--err); }
+.notes { background: var(--warn-bg); border: 1px solid rgba(245,158,11,.25); border-radius: 6px; padding: var(--sp-4); margin-top: var(--sp-4); font-size: 13px; line-height: 1.7; }
+.notes h4 { color: var(--warn); font-size: 11px; text-transform: uppercase; letter-spacing: .1em; margin-bottom: var(--sp-2); }
+.notes ul { padding-left: 18px; } .notes li { margin-bottom: var(--sp-1); }
+
+/* ── Toast ─────────────────────────────────────────────────── */
+.toast-container { position: fixed; top: var(--sp-4); right: var(--sp-4); z-index: 200; display: flex; flex-direction: column; gap: var(--sp-2); }
+.toast { padding: 10px 16px; border-radius: 6px; font-family: var(--mono); font-size: 12px; max-width: 360px; animation: slideIn .3s ease-out; box-shadow: var(--shadow); }
+.toast.error { background: var(--err-bg); border: 1px solid var(--err); color: var(--err); }
+.toast.success { background: var(--accent-bg); border: 1px solid var(--accent); color: var(--accent); }
+.toast.warn { background: var(--warn-bg); border: 1px solid var(--warn); color: var(--warn); }
+
+/* ── Animations ───────────────────────────────────────────── */
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+@keyframes slideIn { from { opacity: 0; transform: translateX(20px); } to { opacity: 1; transform: translateX(0); } }
+
+/* ── Responsive ───────────────────────────────────────────── */
+@media (max-width: 640px) {
+  .hdr { flex-direction: column; gap: var(--sp-2); }
+  .conn-form { flex-direction: column; }
+  .conn-form input { width: 100%; }
+  .bulk-bar { flex-direction: column; }
+  .browse-toolbar { flex-direction: column; align-items: flex-start; }
+}
+</style>
+
+<header>
+  <div class="hdr">
+    <div class="logo"><span class="logo-mark">TG</span><span class="logo-text">Console</span></div>
+    <div class="hdr-right">
+      <div class="hdr-status" id="hdr-status" style="display:none">
+        <span class="dot on"></span>
+        <span id="tenant-lbl"></span>
+        <button class="btn-disc" onclick="disconnect()">Switch</button>
+      </div>
+      <button class="theme-toggle" onclick="cycleTheme()" title="Toggle theme" aria-label="Toggle theme">&#9681;</button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <!-- Connection -->
+  <section class="panel" id="conn-panel">
+    <div id="sess-list"></div>
+    <div class="conn-sep">connect to a new tenant</div>
+    <div class="conn-form">
+      <input id="inp-tenant" placeholder="Tenant name" aria-label="Tenant name">
+      <input id="inp-key" type="password" placeholder="API key" aria-label="API key">
+      <button class="btn btn-p" onclick="connDirect()">Connect</button>
+    </div>
+  </section>
+
+  <!-- Main content (hidden until connected) -->
+  <div id="main-content" style="display:none">
+    <div class="panel"><div class="entity-picker" id="entity-picker"></div></div>
+
+    <div id="browse-content" style="display:none">
+      <div class="browse-toolbar">
+        <span class="browse-label" id="browse-label"></span>
+        <div class="browse-right">
+          <input class="search-input" id="search-input" placeholder="Filter..." oninput="filterTable(this.value)" aria-label="Filter table">
+          <button class="btn btn-s btn-xs" onclick="dlCSV()">CSV</button>
+          <button class="btn btn-s btn-xs" onclick="dlJSON()">JSON</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="data-table" id="browse-table"></table></div>
+      <div class="table-status" id="browse-status"></div>
+    </div>
+    <div id="browse-loading" class="panel" style="display:none">
+      <div class="erow"><span class="eicon a">&#9673;</span><span class="ename">Loading...</span></div>
+    </div>
+    <div id="browse-empty" style="display:none;text-align:center;padding:var(--sp-6);color:var(--dim)"></div>
+
+    <div class="bulk-bar">
+      <button class="btn btn-p" onclick="openExportModal()">Export All to ZIP</button>
+      <button class="btn btn-s" onclick="openImportModal()">Import from ZIP</button>
+    </div>
+  </div>
+</main>
+
+<!-- Toast container -->
+<div class="toast-container" id="toast-container"></div>
+
+<!-- Modal (reused for export, import, confirm) -->
+<div class="modal" id="modal" role="dialog" aria-modal="true">
+  <div class="modal-box" id="modal-box">
+    <h3 id="modal-title"></h3>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-acts" id="modal-acts"></div>
+  </div>
+</div>
+
+<script>
+/* ── State ─────────────────────────────────────────────────── */
+const S = {
+  session: null, tenant: null, connected: false,
+  caps: null, expId: null, impFid: null, impManifest: null, impDiff: null,
+  browseEntity: null, browseData: null, browseCache: {},
+  heartbeatId: null
+};
+
+/* ── Init ──────────────────────────────────────────────────── */
+document.addEventListener('DOMContentLoaded', () => {
+  loadCaps(); loadSessions(); initTheme();
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeModal();
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && document.activeElement.tagName !== 'INPUT') {
+      e.preventDefault(); const si = document.getElementById('search-input'); if (si) si.focus();
+    }
+    if (e.key >= '1' && e.key <= '9' && document.activeElement.tagName !== 'INPUT' && S.connected) {
+      const pills = document.querySelectorAll('.entity-pill');
+      const idx = parseInt(e.key) - 1;
+      if (pills[idx]) pills[idx].click();
+    }
+  });
+});
+
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+/* ── Theme ─────────────────────────────────────────────────── */
+const THEMES = ['dark', 'light', 'accessible'];
+const THEME_ICONS = { dark: '\\u25d1', light: '\\u2600', accessible: '\\u2b24' };
+function initTheme() {
+  const saved = localStorage.getItem('tg-theme');
+  if (saved && THEMES.includes(saved)) applyTheme(saved);
+  else if (window.matchMedia('(prefers-color-scheme: light)').matches) applyTheme('light');
+}
+function applyTheme(t) {
+  if (t === 'dark') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', t);
+  document.querySelector('.theme-toggle').innerHTML = THEME_ICONS[t] || THEME_ICONS.dark;
+  localStorage.setItem('tg-theme', t);
+}
+function cycleTheme() {
+  const cur = localStorage.getItem('tg-theme') || 'dark';
+  const next = THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length];
+  applyTheme(next);
+}
+
+/* ── Toast ─────────────────────────────────────────────────── */
+function toast(msg, type = 'error') {
+  const c = document.getElementById('toast-container');
+  const t = document.createElement('div'); t.className = 'toast ' + type; t.textContent = msg;
+  c.appendChild(t); setTimeout(() => t.remove(), 5000);
+}
+
+/* ── Capabilities ─────────────────────────────────────────── */
+async function loadCaps() {
+  try { const r = await fetch('/api/capabilities'); S.caps = await r.json(); } catch (e) { console.error(e); }
+}
+
+/* ── Sessions ─────────────────────────────────────────────── */
+async function loadSessions() {
+  try {
+    const r = await fetch('/api/sessions'); const ss = await r.json();
+    const el = document.getElementById('sess-list');
+    if (!ss.length) { el.innerHTML = '<div class="conn-label">No saved sessions</div>'; return; }
+    let h = '<div class="conn-label">Saved sessions</div><div class="sess-pills">';
+    ss.forEach(s => {
+      h += '<div class="sess-pill" onclick="connSession(\\'' + esc(s.name) + '\\',\\'' + esc(s.tenant) + '\\')">'
+        + esc(s.name) + ' <span class="tenant">' + esc(s.tenant) + '</span>'
+        + '<span class="x" onclick="event.stopPropagation();delSession(\\'' + esc(s.name) + '\\')">&times;</span></div>';
+    });
+    h += '</div>'; el.innerHTML = h;
+  } catch (e) { console.error(e); }
+}
+
+async function connSession(name, tenant) {
+  try {
+    const r = await fetch('/api/test-session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session: name }) });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || 'Session invalid'); return; }
+  } catch (e) { toast('Connection test failed'); return; }
+  S.session = name; S.tenant = tenant;
+  setConnected(true);
+}
+
+async function connDirect() {
+  const t = document.getElementById('inp-tenant').value.trim();
+  const k = document.getElementById('inp-key').value.trim();
+  if (!t || !k) { toast('Enter tenant name and API key'); return; }
+  try {
+    const r = await fetch('/api/sessions/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tenant: t, token: k }) });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || 'Connection failed'); return; }
+    S.session = d.name; S.tenant = d.tenant;
+    await loadSessions();
+    document.getElementById('inp-tenant').value = '';
+    document.getElementById('inp-key').value = '';
+    setConnected(true);
+    toast('Session "' + d.name + '" saved', 'success');
+  } catch (e) { toast(e.message); }
+}
+
+async function delSession(name) {
+  openModal('Delete Session', '<p>Delete session <strong>' + esc(name) + '</strong>?</p>', [
+    { label: 'Cancel', cls: 'btn-s', action: closeModal },
+    { label: 'Delete', cls: 'btn-d', action: async () => {
+      closeModal(); await fetch('/api/sessions/' + encodeURIComponent(name), { method: 'DELETE' });
+      if (S.session === name) disconnect();
+      await loadSessions(); toast('Session deleted', 'success');
+    }}
+  ]);
+}
+
+/* ── Connection State ─────────────────────────────────────── */
+function setConnected(c) {
+  S.connected = c;
+  document.getElementById('hdr-status').style.display = c ? 'flex' : 'none';
+  document.getElementById('tenant-lbl').textContent = c ? S.tenant : '';
+  document.getElementById('conn-panel').style.display = c ? 'none' : 'block';
+  document.getElementById('main-content').style.display = c ? 'block' : 'none';
+  if (c) {
+    renderPicker();
+    if (S.caps && S.caps.browsable && S.caps.browsable.length) loadEntity(S.caps.browsable[0].key);
+    S.heartbeatId = setInterval(heartbeat, 60000);
+  } else {
+    if (S.heartbeatId) clearInterval(S.heartbeatId);
+  }
+}
+
+function disconnect() {
+  S.session = null; S.tenant = null; S.browseEntity = null; S.browseData = null; S.browseCache = {};
+  document.getElementById('entity-picker').innerHTML = '';
+  setConnected(false);
+}
+
+async function heartbeat() {
+  if (!S.session) return;
+  try {
+    const r = await fetch('/api/health?session=' + encodeURIComponent(S.session));
+    if (!r.ok) toast('Connection lost — session may have expired', 'warn');
+  } catch (e) { toast('Connection lost', 'warn'); }
+}
+
+/* ── Modal ─────────────────────────────────────────────────── */
+function openModal(title, bodyHtml, buttons) {
+  document.getElementById('modal-title').textContent = title;
+  document.getElementById('modal-body').innerHTML = bodyHtml;
+  const acts = document.getElementById('modal-acts');
+  acts.innerHTML = '';
+  (buttons || []).forEach(b => {
+    const btn = document.createElement('button');
+    btn.className = 'btn ' + (b.cls || 'btn-s'); btn.textContent = b.label;
+    btn.onclick = b.action; acts.appendChild(btn);
+  });
+  document.getElementById('modal').classList.add('open');
+}
+function closeModal() { document.getElementById('modal').classList.remove('open'); }
+
+/* ── Browse ────────────────────────────────────────────────── */
+function renderPicker() {
+  if (!S.caps || !S.caps.browsable) return;
+  const el = document.getElementById('entity-picker');
+  if (el.children.length) return;
+  S.caps.browsable.forEach((e, i) => {
+    const btn = document.createElement('button');
+    btn.className = 'entity-pill'; btn.dataset.key = e.key;
+    btn.textContent = e.label; btn.onclick = () => loadEntity(e.key);
+    el.appendChild(btn);
+  });
+}
+
+async function loadEntity(key) {
+  document.querySelectorAll('.entity-pill').forEach(p => p.classList.toggle('on', p.dataset.key === key));
+  S.browseEntity = key;
+  document.getElementById('search-input').value = '';
+  if (S.browseCache[key]) { S.browseData = S.browseCache[key]; showBrowseTable(S.browseData); return; }
+  document.getElementById('browse-content').style.display = 'none';
+  document.getElementById('browse-empty').style.display = 'none';
+  document.getElementById('browse-loading').style.display = 'block';
+  try {
+    const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || 'Failed to load'); return; }
+    S.browseData = d; S.browseCache[key] = d; showBrowseTable(d);
+  } catch (e) { toast(e.message); }
+  finally { document.getElementById('browse-loading').style.display = 'none'; }
+}
+
+function showBrowseTable(d) {
+  document.getElementById('browse-loading').style.display = 'none';
+  if (!d.rows.length) {
+    document.getElementById('browse-content').style.display = 'none';
+    const em = document.getElementById('browse-empty');
+    em.textContent = 'No ' + d.label.toLowerCase() + ' found'; em.style.display = 'block'; return;
+  }
+  document.getElementById('browse-empty').style.display = 'none';
+  document.getElementById('browse-content').style.display = 'block';
+  document.getElementById('browse-label').innerHTML = esc(d.label) + ' &mdash; <span class="ct">' + d.count + '</span>';
+  updateStatusLine(d.count, d.count, d.label);
+  const tbl = document.getElementById('browse-table');
+  let h = '<thead><tr>';
+  d.columns.forEach(c => { h += '<th>' + esc(c.label) + '</th>'; });
+  h += '</tr></thead><tbody>';
+  d.rows.forEach(row => {
+    h += '<tr>'; d.columns.forEach(c => { h += '<td>' + renderCell(row[c.key]) + '</td>'; }); h += '</tr>';
+  });
+  h += '</tbody>'; tbl.innerHTML = h;
+  const pill = document.querySelector('.entity-pill[data-key="' + d.entity + '"]');
+  if (pill && !pill.querySelector('.badge')) {
+    const b = document.createElement('span'); b.className = 'badge'; b.textContent = d.count; pill.appendChild(b);
+  }
+}
+
+function renderCell(v) {
+  if (v === null || v === undefined) return '<span style="color:var(--dim)">&mdash;</span>';
+  if (typeof v === 'boolean') return v ? '<span style="color:var(--accent)">&#10003;</span>' : '<span style="color:var(--dim)">&mdash;</span>';
+  if (typeof v === 'number') return '<span style="font-variant-numeric:tabular-nums">' + v + '</span>';
+  const s = esc(String(v));
+  if (/^(ALIVE|ACTIVE)$/i.test(v)) return '<span class="v-state alive">' + s + '</span>';
+  if (/^(DEAD|DISABLED|BLOCKED|REVOKED)/i.test(v)) return '<span class="v-state dead">' + s.replace(/_/g, ' ') + '</span>';
+  if (/^(PENDING|PROVISIONED)/i.test(v)) return '<span class="v-state pending">' + s + '</span>';
+  return s;
+}
+
+function filterTable(term) {
+  if (!S.browseData) return;
+  const rows = document.querySelectorAll('#browse-table tbody tr');
+  const t = term.toLowerCase(); let shown = 0;
+  rows.forEach(row => {
+    const text = row.textContent.toLowerCase();
+    const vis = !t || text.includes(t);
+    row.classList.toggle('hidden', !vis);
+    if (vis) shown++;
+  });
+  updateStatusLine(shown, S.browseData.count, S.browseData.label);
+}
+
+function updateStatusLine(shown, total, label) {
+  const el = document.getElementById('browse-status');
+  el.textContent = shown === total ? 'Showing ' + total + ' ' + label.toLowerCase()
+    : 'Showing ' + shown + ' of ' + total + ' ' + label.toLowerCase();
+}
+
+/* ── Per-entity export ─────────────────────────────────────── */
+function dlCSV() {
+  if (!S.browseData) return; const d = S.browseData;
+  const hdr = d.columns.map(c => '"' + c.label.replace(/"/g, '""') + '"').join(',');
+  const rows = d.rows.map(r => d.columns.map(c => {
+    let v = r[c.key]; if (v === null || v === undefined) v = ''; v = String(v);
+    if (v.includes(',') || v.includes('"') || v.includes('\\n')) v = '"' + v.replace(/"/g, '""') + '"'; return v;
+  }).join(','));
+  dlBlob(hdr + '\\n' + rows.join('\\n'), 'text/csv', d.entity + '.csv');
+}
+function dlJSON() {
+  if (!S.browseData) return;
+  dlBlob(JSON.stringify(S.browseData.rows, null, 2), 'application/json', S.browseData.entity + '.json');
+}
+function dlBlob(content, type, suffix) {
+  const blob = new Blob([content], { type });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = S.tenant + '_' + suffix.replace('.', '_' + new Date().toISOString().split('T')[0] + '.'); a.click();
+}
+
+/* ── Full Export (modal) ───────────────────────────────────── */
+function openExportModal() {
+  let body = '<div id="exp-list">';
+  S.caps.exportable.forEach(e => {
+    body += '<div class="erow" data-e="' + e.key + '"><span class="eicon p">&#9675;</span><span class="ename">' + esc(e.label) + '</span><span class="ecount">&mdash;</span></div>';
+  });
+  body += '</div><div id="exp-done" style="display:none"></div>';
+  openModal('Export Entire Tenant', body, [
+    { label: 'Cancel', cls: 'btn-s', action: closeModal },
+    { label: 'Start Export', cls: 'btn-p', action: doExport }
+  ]);
+}
+
+function doExport() {
+  document.getElementById('modal-acts').innerHTML = '';
+  const es = new EventSource('/api/export/stream?session=' + encodeURIComponent(S.session));
+  es.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if (d.type === 'progress') {
+      const row = document.querySelector('[data-e="' + d.entity + '"]'); if (!row) return;
+      const ic = row.querySelector('.eicon'), ct = row.querySelector('.ecount');
+      if (d.status === 'exporting') { ic.className = 'eicon a'; ic.innerHTML = '&#9673;'; ct.textContent = '...'; }
+      else if (d.status === 'done') { ic.className = 'eicon d'; ic.innerHTML = '&#10003;'; ct.textContent = d.count; ct.className = 'ecount d'; }
+      else if (d.status === 'error') { ic.className = 'eicon e'; ic.innerHTML = '&#10007;'; ct.textContent = 'error'; ct.className = 'ecount e'; }
+    } else if (d.type === 'complete') {
+      es.close(); S.expId = d.export_id;
+      const kb = Math.round(d.size_bytes / 1024);
+      document.getElementById('exp-done').style.display = 'block';
+      document.getElementById('exp-done').innerHTML =
+        '<div class="done-stats"><div class="stat-box"><div class="stat-val">' + d.total_entities + '</div><div class="stat-lbl">Entities</div></div>'
+        + '<div class="stat-box"><div class="stat-val">' + kb + ' KB</div><div class="stat-lbl">Archive</div></div></div>';
+      document.getElementById('modal-acts').innerHTML = '';
+      const btn = document.createElement('button'); btn.className = 'btn btn-p'; btn.textContent = 'Download ZIP';
+      btn.onclick = () => { window.location.href = '/api/export/download/' + S.expId; closeModal(); };
+      document.getElementById('modal-acts').appendChild(btn);
+    }
+  };
+  es.onerror = () => { es.close(); toast('Export connection lost'); closeModal(); };
+}
+
+/* ── Import (modal) ────────────────────────────────────────── */
+function openImportModal() {
+  S.impFid = null; S.impManifest = null; S.impDiff = null;
+  openModal('Import from ZIP', '<div id="imp-drop" class="drop" onclick="document.getElementById(\\'f-input\\').click()">'
+    + '<input type="file" id="f-input" accept=".zip" style="display:none" onchange="onFile(this)">'
+    + '<div class="drop-icon">&#8593;</div><div class="drop-text">Drop export ZIP here or click to browse</div></div>'
+    + '<div id="imp-step" style="display:none"></div>', []);
+  setTimeout(() => {
+    const dz = document.getElementById('imp-drop'); if (!dz) return;
+    dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('over'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('over'));
+    dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('over'); if (e.dataTransfer.files[0]) upFile(e.dataTransfer.files[0]); });
+  }, 100);
+}
+
+function onFile(inp) { if (inp.files[0]) upFile(inp.files[0]); }
+
+async function upFile(file) {
+  const fd = new FormData(); fd.append('file', file);
+  try {
+    const r = await fetch('/api/import/upload', { method: 'POST', body: fd });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || 'Upload failed'); return; }
+    S.impFid = d.file_id; S.impManifest = d.manifest;
+    document.getElementById('imp-drop').style.display = 'none';
+    const step = document.getElementById('imp-step'); step.style.display = 'block';
+    step.innerHTML = '<div class="erow"><span class="eicon a">&#9673;</span><span class="ename">Comparing with target tenant...</span></div>';
+    const dr = await fetch('/api/import/diff', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_id: S.impFid, session: S.session }) });
+    const dd = await dr.json();
+    if (!dr.ok) { toast(dd.error || 'Diff failed'); return; }
+    S.impDiff = dd;
+    showDiffReview(dd);
+  } catch (e) { toast(e.message); }
+}
+
+function showDiffReview(dd) {
+  const step = document.getElementById('imp-step');
+  let h = '<div style="margin-bottom:var(--sp-3);font-size:12px;color:var(--dim)">Source: <strong style="color:var(--bright)">'
+    + esc(S.impManifest.tenant) + '</strong> &rarr; Target: <strong style="color:var(--bright)">' + esc(S.tenant) + '</strong></div>';
+  const s = dd.summary;
+  h += '<div style="display:flex;gap:var(--sp-5);margin-bottom:var(--sp-4);font-family:var(--mono);font-size:12px">'
+    + '<span style="color:var(--accent)">' + s.new + ' new</span>'
+    + '<span style="color:var(--dim)">' + s.unchanged + ' unchanged</span>'
+    + '<span style="color:var(--warn)">' + s.changed + ' changed</span></div>';
+
+  for (const [key, ent] of Object.entries(dd.entities)) {
+    h += '<div class="diff-section"><div class="diff-label">' + esc(ent.label) + '</div>';
+    ent.new.forEach(item => {
+      h += '<div class="diff-row new"><span>' + esc(item.match) + '</span><span style="color:var(--accent);font-size:11px">new</span></div>';
+    });
+    ent.changed.forEach((item, idx) => {
+      h += '<div class="diff-row changed"><div><span>' + esc(item.match) + '</span><div class="diff-fields">';
+      item.diffs.forEach(df => {
+        h += '<span class="old">' + esc(String(df.target ?? '')) + '</span> &rarr; <span class="new-val">' + esc(String(df.source ?? '')) + '</span> (' + esc(df.field) + ') ';
+      });
+      h += '</div></div><div class="diff-action"><select data-key="' + key + '" data-sid="' + item.source_id + '">'
+        + '<option value="skip" selected>Skip</option><option value="add_as_new">Add as CLI_</option></select></div></div>';
+    });
+    if (ent.unchanged.length) {
+      h += '<div class="diff-row unchanged"><span>' + ent.unchanged.length + ' unchanged ' + esc(ent.label.toLowerCase()) + '</span></div>';
+    }
+    h += '</div>';
+  }
+  step.innerHTML = h;
+  document.getElementById('modal-acts').innerHTML = '';
+  const cancel = document.createElement('button'); cancel.className = 'btn btn-s'; cancel.textContent = 'Cancel'; cancel.onclick = closeModal;
+  const apply = document.createElement('button'); apply.className = 'btn btn-p'; apply.textContent = 'Apply Import'; apply.onclick = applyImport;
+  document.getElementById('modal-acts').appendChild(cancel);
+  document.getElementById('modal-acts').appendChild(apply);
+}
+
+async function applyImport() {
+  const actions = {};
+  document.querySelectorAll('.diff-action select').forEach(sel => {
+    const key = sel.dataset.key, sid = sel.dataset.sid;
+    if (!actions[key]) actions[key] = {};
+    actions[key][sid] = sel.value;
+  });
+  await fetch('/api/import/actions', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ file_id: S.impFid, actions }) });
+
+  const step = document.getElementById('imp-step');
+  step.innerHTML = '<div id="imp-progress-list"></div>';
+  document.getElementById('modal-acts').innerHTML = '';
+  let curPhase = null;
+  const pl = document.getElementById('imp-progress-list');
+  const es = new EventSource('/api/import/stream?file_id=' + S.impFid + '&session=' + encodeURIComponent(S.session));
+  es.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if (d.type === 'phase') {
+      if (d.status === 'started') {
+        curPhase = d.phase;
+        pl.innerHTML += '<div class="erow" data-p="' + d.phase + '"><span class="eicon a">&#9673;</span><span class="ename">'
+          + esc(d.label || d.phase) + '</span><span class="ecount">' + (d.total ? '0/' + d.total : '...') + '</span><span class="edetail"></span></div>';
+      } else {
+        const row = document.querySelector('[data-p="' + d.phase + '"]'); if (!row) return;
+        const ic = row.querySelector('.eicon'), ct = row.querySelector('.ecount');
+        const hasErr = d.errors > 0;
+        ic.className = 'eicon ' + (hasErr ? 'e' : 'd'); ic.innerHTML = hasErr ? '&#10007;' : '&#10003;';
+        const parts = [];
+        if (d.created) parts.push(d.created + ' created'); if (d.skipped) parts.push(d.skipped + ' skipped');
+        if (d.errors) parts.push(d.errors + ' errors'); if (d.mapped !== undefined) parts.push(d.mapped + ' mapped');
+        ct.textContent = parts.join(', ') || 'done'; ct.className = 'ecount ' + (hasErr ? 'e' : 'd');
+        row.querySelector('.edetail').textContent = '';
+      }
+    } else if (d.type === 'item' && curPhase) {
+      const row = document.querySelector('[data-p="' + curPhase + '"]'); if (!row) return;
+      if (d.total) row.querySelector('.ecount').textContent = d.index + '/' + d.total;
+      row.querySelector('.edetail').textContent = d.name || '';
+    } else if (d.type === 'complete') {
+      es.close(); showImpDone(d);
+    } else if (d.type === 'error') {
+      es.close(); toast(d.message);
+    }
+  };
+  es.onerror = () => es.close();
+}
+
+function showImpDone(d) {
+  const step = document.getElementById('imp-step');
+  let h = '<h3 style="margin-bottom:var(--sp-4);color:var(--bright)">Import Complete</h3><div class="sum-grid">';
+  for (const [k, s] of Object.entries(d.summary || {})) {
+    const lbl = k.replace(/_/g, ' ');
+    h += '<div class="sum-card"><div class="sl">' + esc(lbl) + '</div>';
+    if (s.created) h += '<div class="sr"><span>Created</span><span class="vc">' + s.created + '</span></div>';
+    if (s.skipped) h += '<div class="sr"><span>Skipped</span><span class="vs">' + s.skipped + '</span></div>';
+    if (s.errors) h += '<div class="sr"><span>Errors</span><span class="ve">' + s.errors + '</span></div>';
+    if (s.mapped !== undefined) h += '<div class="sr"><span>Mapped</span><span class="vc">' + s.mapped + '</span></div>';
+    h += '</div>';
+  }
+  h += '</div><div class="notes"><h4>Manual Follow-up</h4><ul>'
+    + '<li>Deploy <strong>Connector</strong> software and generate tokens</li>'
+    + '<li>Recreate <strong>Service Account Keys</strong></li>'
+    + '<li>Verify <strong>Security Policy</strong> assignments</li>'
+    + '<li>Network <strong>locations</strong> default to Other</li></ul></div>';
+  step.innerHTML = h;
+  document.getElementById('modal-acts').innerHTML = '';
+  const btn = document.createElement('button'); btn.className = 'btn btn-s'; btn.textContent = 'Close';
+  btn.onclick = () => { closeModal(); S.browseCache = {}; if (S.browseEntity) loadEntity(S.browseEntity); };
+  document.getElementById('modal-acts').appendChild(btn);
+}
+</script>
+"""
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def start_server(host: str = "127.0.0.1", port: int = 8080) -> None:
+    import uvicorn
+    print(f"\n  tgcli-web-py")
+    print(f"  \u2192 http://{host}:{port}\n")
+    uvicorn.run(app, host=host, port=port, log_level="warning")
