@@ -87,6 +87,31 @@ EXPORT_REGISTRY: list[EntityDef] = [
 
 ENTITY_MAP = {e.key: e for e in EXPORT_REGISTRY}
 
+
+def _check_missing_entities():
+    """Warn about CLI query modules not in EXPORT_REGISTRY."""
+    import importlib, pkgutil
+    try:
+        import tgcli.queries as qpkg
+        known_keys = {e.key for e in EXPORT_REGISTRY}
+        known_mods = set()
+        for e in EXPORT_REGISTRY:
+            mod_ref = str(e.query)[:50]
+            known_mods.add(e.key)
+        covered_mods = {"accounts", "connectors", "devices", "dnssec", "groups",
+                        "keys", "mappings", "networks", "policies", "resources", "users"}
+        for _, mod_name, _ in pkgutil.iter_modules(qpkg.__path__):
+            if mod_name.startswith("_") or mod_name in covered_mods:
+                continue
+            mod = importlib.import_module(f"tgcli.queries.{mod_name}")
+            has_list = any(a.startswith("LIST_") for a in dir(mod) if isinstance(getattr(mod, a, None), str))
+            if has_list:
+                logger.warning("tgcli.queries.%s has LIST_* queries but no EntityDef in EXPORT_REGISTRY", mod_name)
+    except Exception:
+        pass
+
+_check_missing_entities()
+
 BROWSE_HINTS: dict[str, list[str]] = {
     "resources": ["name", "isActive", "address.value", "remoteNetwork.name", "alias", "routingMode"],
     "connectors": ["name", "state", "hostname", "publicIP", "remoteNetwork.name"],
@@ -113,6 +138,13 @@ _uploads: dict[str, dict] = {}
 # ---------------------------------------------------------------------------
 
 def _make_client(session: str) -> TwingateClient:
+    import keyring
+    hostname = keyring.get_password("tgcli", f"{session}:hostname")
+    if hostname and hostname != "twingate.com":
+        client = TwingateClient(session)
+        tenant = keyring.get_password("tgcli", f"{session}:tenant") or ""
+        client._url = f"https://{tenant}.{hostname}/api/graphql/"
+        return client
     return TwingateClient(session)
 
 
@@ -122,6 +154,14 @@ def _get_tenant(session: str) -> str:
         return keyring.get_password("tgcli", f"{session}:tenant") or "unknown"
     except Exception:
         return "unknown"
+
+
+def _get_hostname(session: str) -> str:
+    try:
+        import keyring
+        return keyring.get_password("tgcli", f"{session}:hostname") or "twingate.com"
+    except Exception:
+        return "twingate.com"
 
 
 def _nodes(pages: list[list[dict]]) -> list[dict]:
@@ -240,33 +280,30 @@ async def capabilities():
 
 @app.get("/api/sessions")
 async def list_sessions():
-    return [{"name": s, "tenant": _get_tenant(s)} for s in SessionManager.list_sessions()]
+    return [{"name": s, "tenant": _get_tenant(s), "hostname": _get_hostname(s)} for s in SessionManager.list_sessions()]
 
 
 @app.post("/api/sessions/create")
 async def create_session(body: dict):
+    name = body.get("name", "").strip()
     tenant = body.get("tenant", "").strip()
     token = body.get("token", "").strip()
-    name = body.get("name", "").strip()
-    if not tenant or not token:
-        return JSONResponse({"error": "Tenant and API key required"}, status_code=400)
-    if not name:
-        name = tenant.capitalize()
-    existing = SessionManager.list_sessions()
-    if name in existing:
-        base, i = name, 2
-        while name in existing:
-            name = f"{base}-{i}"
-            i += 1
+    hostname = body.get("hostname", "twingate.com").strip() or "twingate.com"
+    if not name or not tenant or not token:
+        return JSONResponse({"error": "Session name, tenant, and API key required"}, status_code=400)
+    if name in SessionManager.list_sessions():
+        return JSONResponse({"error": f"Session '{name}' already exists"}, status_code=400)
     client = TwingateClient("")
     client._token = token
-    client._url = f"https://{tenant}.twingate.com/api/graphql/"
+    client._url = f"https://{tenant}.{hostname}/api/graphql/"
     try:
         await asyncio.to_thread(client.execute, pol_q.LIST_POLICIES, {"cursor": "0"})
     except (TwingateAuthError, TwingateAPIError, Exception) as exc:
         return JSONResponse({"error": f"Credentials invalid: {exc}"}, status_code=401)
-    await asyncio.to_thread(SessionManager.store, name, tenant, token)
-    return {"ok": True, "name": name, "tenant": tenant}
+    await asyncio.to_thread(SessionManager.store, name, tenant, token, hostname == "stg.opstg.com")
+    import keyring
+    keyring.set_password("tgcli", f"{name}:hostname", hostname)
+    return {"ok": True, "name": name, "tenant": tenant, "hostname": hostname}
 
 
 @app.delete("/api/sessions/{name}")
@@ -1100,6 +1137,7 @@ HTML_CONTENT = """\
   --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
   --mono: 'SF Mono', 'Cascadia Code', 'Fira Code', Menlo, Monaco, 'Courier New', monospace;
   --r: 8px; --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px;
+  --fs-xs: 10px; --fs-sm: 12px; --fs-md: 13px; --fs-lg: 16px; --fs-xl: 20px;
   --shadow: 0 2px 12px rgba(0,0,0,.25);
 }
 [data-theme="light"] {
@@ -1165,7 +1203,8 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .connect-loading .btn-p::after { content: ' ...'; }
 .conn-sep { text-align: center; color: var(--dim); font-size: 11px; margin: var(--sp-3) 0; text-transform: uppercase; letter-spacing: .1em; }
 .conn-form { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
-.conn-form input, .conn-form select { flex: 1; min-width: 140px; background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: 4px; font-family: var(--mono); font-size: 13px; transition: border-color .2s; }
+.conn-form input, .conn-form select { flex: 1; min-width: 140px; background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: var(--r); font-family: var(--mono); font-size: var(--fs-md); transition: border-color .2s; }
+.conn-form select { padding-right: 28px; }
 .conn-form input:focus { border-color: var(--accent); outline: 2px solid transparent; }
 .conn-form input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
@@ -1178,7 +1217,9 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .btn-s { background: var(--elevated); color: var(--text); border: 1px solid var(--border); }
 .btn-s:hover { border-color: var(--border2); }
 .btn-d { background: var(--err); color: #fff; }
-.btn-xs { padding: 5px 10px; font-size: 11px; border-radius: 4px; }
+.btn-xs { padding: 5px 10px; font-size: var(--fs-sm); border-radius: var(--r); height: 28px; }
+.btn-danger-s { background: none; border: 1px solid var(--err); color: var(--err); padding: 5px 12px; border-radius: var(--r); font-size: var(--fs-sm); height: 34px; cursor: pointer; font-family: var(--sans); font-weight: 600; transition: background .2s; }
+.btn-danger-s:hover { background: var(--err-bg); }
 
 /* ── Entity Picker ────────────────────────────────────────── */
 .entity-picker { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -1341,7 +1382,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .picker-sep { width: 1px; height: 20px; background: var(--border); margin: 0 2px; align-self: center; }
 
 /* ── Refresh + Timestamp ──────────────────────────────────── */
-.refresh-btn { background: none; border: 1px solid var(--border); color: var(--dim); width: 26px; height: 26px; border-radius: 4px; cursor: pointer; font-size: 13px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; }
+.refresh-btn { background: none; border: 1px solid var(--border); color: var(--dim); width: 28px; height: 28px; border-radius: var(--r); cursor: pointer; font-size: var(--fs-sm); display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; }
 .refresh-btn:hover { border-color: var(--accent); color: var(--accent); }
 .refresh-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .timestamp { font-family: var(--mono); font-size: 10px; color: var(--dim); }
@@ -1412,9 +1453,11 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
   <section class="panel" id="conn-panel">
     <div id="sess-list"></div>
     <div class="conn-sep">connect to a new tenant</div>
-    <div class="conn-form">
-      <input id="inp-tenant" placeholder="Tenant name" aria-label="Tenant name">
-      <input id="inp-key" type="password" placeholder="API key" aria-label="API key">
+    <div class="conn-form" style="flex-wrap:wrap">
+      <input id="inp-name" placeholder="Session name" aria-label="Session name" style="flex:1;min-width:180px">
+      <input id="inp-tenant" placeholder="Tenant" aria-label="Tenant name" style="flex:1;min-width:120px">
+      <input id="inp-key" type="password" placeholder="API key" aria-label="API key" style="flex:2;min-width:180px">
+      <input id="inp-host" placeholder="twingate.com" value="twingate.com" aria-label="Hostname" style="flex:1;min-width:140px">
       <button class="btn btn-p" onclick="connDirect()">Connect</button>
     </div>
   </section>
@@ -1549,15 +1592,17 @@ async function loadSessions() {
       + '<div class="conn-form">'
       + '<select id="sess-sel" aria-label="Saved sessions"></select>'
       + '<button class="btn btn-p" onclick="connFromDropdown()">Connect</button>'
-      + '<button class="btn btn-s btn-xs" id="del-sess-btn" onclick="delFromDropdown()" style="display:none" title="Delete session">&times;</button>'
+      + '<button class="btn-danger-s" id="del-sess-btn" onclick="delFromDropdown()" style="display:none">Delete</button>'
       + '</div>';
     const sel = document.getElementById('sess-sel');
     sel.innerHTML = '<option value="">Select a session...</option>';
     ss.forEach(s => {
       const opt = document.createElement('option');
-      opt.value = s.name; opt.dataset.tenant = s.tenant;
-      const showTenant = s.name.toLowerCase() !== s.tenant.toLowerCase();
-      opt.textContent = s.name + (showTenant ? ' (' + s.tenant + ')' : '');
+      opt.value = s.name; opt.dataset.tenant = s.tenant; opt.dataset.hostname = s.hostname || 'twingate.com';
+      const extra = [];
+      if (s.name.toLowerCase() !== s.tenant.toLowerCase()) extra.push(s.tenant);
+      if (s.hostname && s.hostname !== 'twingate.com') extra.push(s.hostname);
+      opt.textContent = s.name + (extra.length ? ' (' + extra.join(' · ') + ')' : '');
       sel.appendChild(opt);
     });
     sel.addEventListener('change', () => {
@@ -1595,23 +1640,27 @@ async function connSession(name, tenant) {
 }
 
 async function connDirect() {
+  const n = document.getElementById('inp-name').value.trim();
   const t = document.getElementById('inp-tenant').value.trim();
   const k = document.getElementById('inp-key').value.trim();
-  if (!t || !k) { toast('Enter tenant name and API key'); return; }
-  const form = document.querySelector('.conn-form');
-  form.classList.add('connect-loading');
+  const h = document.getElementById('inp-host').value.trim() || 'twingate.com';
+  if (!n || !t || !k) { toast('Enter session name, tenant, and API key'); return; }
+  const form = document.querySelector('#conn-panel .conn-form:last-of-type');
+  if (form) form.classList.add('connect-loading');
   try {
-    const r = await fetch('/api/sessions/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tenant: t, token: k }) });
+    const r = await fetch('/api/sessions/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: n, tenant: t, token: k, hostname: h }) });
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Connection failed'); return; }
     S.session = d.name; S.tenant = d.tenant;
     await loadSessions();
+    document.getElementById('inp-name').value = '';
     document.getElementById('inp-tenant').value = '';
     document.getElementById('inp-key').value = '';
+    document.getElementById('inp-host').value = 'twingate.com';
     setConnected(true);
     toast('Session "' + d.name + '" saved', 'success');
   } catch (e) { toast(e.message); }
-  finally { form.classList.remove('connect-loading'); }
+  finally { if (form) form.classList.remove('connect-loading'); }
 }
 
 async function delSession(name) {
