@@ -1480,7 +1480,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
         <span class="readonly-badge" id="ro-badge" style="display:none">Read-only</span>
         <button class="hdr-btn" onclick="disconnect()" title="Switch tenant" aria-label="Switch tenant">&#8596;</button>
       </div>
-      <button class="hdr-btn" onclick="openSettings()" title="Settings" aria-label="Settings" style="display:none" id="settings-btn">&#9881;</button>
+      <button class="hdr-btn" onclick="openSettings()" title="Settings" aria-label="Settings" style="display:none;font-size:24px" id="settings-btn">&#9881;</button>
       <button class="hdr-btn" onclick="showHelp()" title="Help" aria-label="Help" id="help-btn" style="display:none">?</button>
       <button class="hdr-btn" id="theme-btn" onclick="cycleTheme()" title="Dark" aria-label="Toggle theme">&#9789;</button>
     </div>
@@ -2389,6 +2389,7 @@ function openExportModal() {
       const stale = age > getCacheTTL();
       cacheInfo = '<span style="font-size:10px;color:' + (stale ? 'var(--warn)' : 'var(--dim)') + ';margin-left:8px">'
         + (cached.count || '?') + ' items, ' + relativeTime(age) + (stale ? ' (stale)' : '') + '</span>';
+      if (stale) cacheInfo += '<button class="btn btn-s btn-xs" style="margin-left:6px;height:22px;font-size:10px" onclick="refreshForExport(\\'' + e.key + '\\',this)">&#8635;</button>';
     }
     body += '<div class="erow" data-e="' + e.key + '"><span class="eicon p">&#9675;</span><span class="ename">' + esc(e.label) + cacheInfo + '</span><span class="ecount">&mdash;</span></div>';
   });
@@ -2397,6 +2398,17 @@ function openExportModal() {
     { label: 'Cancel', cls: 'btn-s', action: closeModal },
     { label: 'Start Export', cls: 'btn-p', action: doExport }
   ]);
+}
+
+async function refreshForExport(key, btn) {
+  btn.disabled = true; btn.textContent = '...';
+  try {
+    cacheClear(key); delete S.browseCache[key];
+    const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
+    const d = await r.json();
+    if (r.ok) { cacheSet(key, d); S.browseCache[key] = d; toast(d.label + ' refreshed', 'success'); }
+  } catch(e) { toast(e.message); }
+  closeModal(); openExportModal();
 }
 
 function doExport() {
