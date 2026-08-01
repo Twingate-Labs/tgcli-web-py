@@ -1811,7 +1811,7 @@ function showBrowseError(msg) {
 }
 
 /* ── localStorage Cache ────────────────────────────────────── */
-const CACHE_TTL = 5 * 60 * 1000;
+function getCacheTTL() { const v = parseInt(localStorage.getItem('tg-cache-ttl')); return (v > 0 ? v : 30) * 60 * 1000; }
 function cacheKey(entity) { return 'tg-browse-' + S.session + '-' + entity; }
 function cacheGet(entity) {
   try {
@@ -1819,7 +1819,7 @@ function cacheGet(entity) {
     if (!raw) return null;
     const cached = JSON.parse(raw);
     cached._age = Date.now() - cached.fetchedAt;
-    cached._stale = cached._age > CACHE_TTL;
+    cached._stale = cached._age > getCacheTTL();
     return cached;
   } catch(e) { return null; }
 }
@@ -1888,7 +1888,7 @@ function showBrowseTable(d) {
 
   const age = d.fetchedAt ? Date.now() - d.fetchedAt : 0;
   const tsEl = document.getElementById('browse-ts');
-  if (age > CACHE_TTL) { tsEl.innerHTML = '<span style="color:var(--warn)">' + relativeTime(age) + ' (stale)</span>'; }
+  if (age > getCacheTTL()) { tsEl.innerHTML = '<span style="color:var(--warn)">' + relativeTime(age) + ' (stale)</span>'; }
   else if (age > 0) { tsEl.textContent = relativeTime(age); }
   else { tsEl.textContent = 'just now'; }
   const pill = document.querySelector('.entity-pill[data-key="' + d.entity + '"]');
@@ -2039,29 +2039,43 @@ function showHelp() {
 
 /* ── Health Dashboard ──────────────────────────────────────── */
 async function loadHealthDashboard() {
+  const cached = cacheGet('_health');
+  if (cached) {
+    renderHealth(cached);
+    if (!cached._stale) return;
+  } else {
+    document.getElementById('health-grid').innerHTML =
+      ('<div class="health-card"><div class="skeleton skel-block" style="height:60px"></div></div>').repeat(4);
+    document.getElementById('health-panel').style.display = 'block';
+  }
   try {
     const r = await fetch('/api/health-dashboard?session=' + encodeURIComponent(S.session));
     const d = await r.json();
-    const g = document.getElementById('health-grid');
-    g.innerHTML =
-      '<div class="health-card"><div class="hc-label">Connectors</div><div class="hc-stats">'
-      + '<div class="hc-stat"><div class="hc-val good">' + (d.connectors?.alive||0) + '</div><div class="hc-sub">alive</div></div>'
-      + '<div class="hc-stat"><div class="hc-val ' + (d.connectors?.dead?'bad':'neutral') + '">' + (d.connectors?.dead||0) + '</div><div class="hc-sub">dead</div></div>'
-      + '</div></div>'
-      + '<div class="health-card"><div class="hc-label">Resources</div><div class="hc-stats">'
-      + '<div class="hc-stat"><div class="hc-val good">' + (d.resources?.active||0) + '</div><div class="hc-sub">active</div></div>'
-      + '<div class="hc-stat"><div class="hc-val ' + (d.resources?.unreachable?'bad':'neutral') + '">' + (d.resources?.unreachable||0) + '</div><div class="hc-sub">unreachable</div></div>'
-      + '</div></div>'
-      + '<div class="health-card"><div class="hc-label">Users</div><div class="hc-stats">'
-      + '<div class="hc-stat"><div class="hc-val good">' + (d.users?.active||0) + '</div><div class="hc-sub">active</div></div>'
-      + '<div class="hc-stat"><div class="hc-val neutral">' + (d.users?.disabled||0) + '</div><div class="hc-sub">disabled</div></div>'
-      + '</div></div>'
-      + '<div class="health-card"><div class="hc-label">Groups</div><div class="hc-stats">'
-      + '<div class="hc-stat"><div class="hc-val good">' + (d.groups?.MANUAL||0) + '</div><div class="hc-sub">manual</div></div>'
-      + '<div class="hc-stat"><div class="hc-val neutral">' + (d.groups?.SYNCED||0) + '</div><div class="hc-sub">synced</div></div>'
-      + '</div></div>';
-    document.getElementById('health-panel').style.display = 'block';
+    cacheSet('_health', d);
+    renderHealth(d);
   } catch (e) { console.error('Health dashboard:', e); }
+}
+
+function renderHealth(d) {
+  const g = document.getElementById('health-grid');
+  g.innerHTML =
+    '<div class="health-card"><div class="hc-label">Connectors</div><div class="hc-stats">'
+    + '<div class="hc-stat"><div class="hc-val good">' + (d.connectors?.alive||0) + '</div><div class="hc-sub">alive</div></div>'
+    + '<div class="hc-stat"><div class="hc-val ' + (d.connectors?.dead?'bad':'neutral') + '">' + (d.connectors?.dead||0) + '</div><div class="hc-sub">dead</div></div>'
+    + '</div></div>'
+    + '<div class="health-card"><div class="hc-label">Resources</div><div class="hc-stats">'
+    + '<div class="hc-stat"><div class="hc-val good">' + (d.resources?.active||0) + '</div><div class="hc-sub">active</div></div>'
+    + '<div class="hc-stat"><div class="hc-val ' + (d.resources?.unreachable?'bad':'neutral') + '">' + (d.resources?.unreachable||0) + '</div><div class="hc-sub">unreachable</div></div>'
+    + '</div></div>'
+    + '<div class="health-card"><div class="hc-label">Users</div><div class="hc-stats">'
+    + '<div class="hc-stat"><div class="hc-val good">' + (d.users?.active||0) + '</div><div class="hc-sub">active</div></div>'
+    + '<div class="hc-stat"><div class="hc-val neutral">' + (d.users?.disabled||0) + '</div><div class="hc-sub">disabled</div></div>'
+    + '</div></div>'
+    + '<div class="health-card"><div class="hc-label">Groups</div><div class="hc-stats">'
+    + '<div class="hc-stat"><div class="hc-val good">' + (d.groups?.MANUAL||0) + '</div><div class="hc-sub">manual</div></div>'
+    + '<div class="hc-stat"><div class="hc-val neutral">' + (d.groups?.SYNCED||0) + '</div><div class="hc-sub">synced</div></div>'
+    + '</div></div>';
+  document.getElementById('health-panel').style.display = 'block';
 }
 
 /* ── Detail Panel ─────────────────────────────────────────── */
@@ -2188,6 +2202,7 @@ async function openSettings() {
     + '<div class="settings-field"><label>Max retries</label><input type="number" id="cfg-retries" value="' + (cfg.max_retries||3) + '" min="0" max="10"><div style="font-size:10px;color:var(--dim);margin-top:2px">Retries on rate-limited (429) responses</div></div>'
     + '<div class="settings-field"><label>Throttle wait (s)</label><input type="number" id="cfg-throttle" value="' + (cfg.throttle_wait||60) + '" min="1" max="300"><div style="font-size:10px;color:var(--dim);margin-top:2px">Seconds to wait between retries</div></div>'
     + '<div class="settings-field"><label>Timeout (s)</label><input type="number" id="cfg-timeout" value="' + (cfg.timeout||30) + '" min="5" max="120"><div style="font-size:10px;color:var(--dim);margin-top:2px">Max wait per API request</div></div>'
+    + '<div class="settings-field"><label>Cache (min)</label><input type="number" id="cfg-cache" value="' + (parseInt(localStorage.getItem('tg-cache-ttl'))||30) + '" min="0" max="1440"><div style="font-size:10px;color:var(--dim);margin-top:2px">Browse data cache duration. 0 = no cache.</div></div>'
     + '</div></div>'
     + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Safety</div>'
@@ -2257,6 +2272,7 @@ function saveSettings() {
     timeout: parseInt(document.getElementById('cfg-timeout').value) || 30
   };
   fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
+  localStorage.setItem('tg-cache-ttl', parseInt(document.getElementById('cfg-cache').value) || 30);
   S.readOnly = document.getElementById('cfg-readonly').checked;
   localStorage.setItem('tg-readonly', S.readOnly);
   applyReadOnly();
