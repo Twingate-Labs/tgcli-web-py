@@ -1484,7 +1484,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .help-tip .ht-dismiss { background: rgba(0,0,0,.2); border: none; color: #000; font-size: 10px; padding: 2px 8px; border-radius: 3px; cursor: pointer; margin-top: 4px; float: right; }
 
 /* ── Fetch Banner ──────────────────────────────────────────── */
-.fetch-banner { background: var(--accent-bg); border: 1px solid var(--accent); border-radius: var(--r); padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-3); font-family: var(--mono); font-size: var(--fs-sm); color: var(--accent); display: flex; align-items: center; gap: var(--sp-3); }
+.fetch-banner { background: var(--accent-bg); border: 1px solid var(--accent); border-radius: var(--r); padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-3); font-family: var(--mono); font-size: var(--fs-sm); color: var(--accent); display: flex; align-items: center; gap: var(--sp-3); position: sticky; top: 0; z-index: 10; }
 .fetch-banner .fb-spinner { width: 14px; height: 14px; border: 2px solid var(--accent); border-top-color: transparent; border-radius: 50%; animation: spin .6s linear infinite; flex-shrink: 0; }
 
 .browse-error { text-align: center; padding: var(--sp-5); color: var(--dim); }
@@ -2236,15 +2236,42 @@ function loadHealthFromCache() {
   if (cached) {
     renderHealth(cached);
     updatePillsFromHealth(cached);
-  } else {
-    document.getElementById('health-grid').innerHTML =
-      '<div style="text-align:center;padding:var(--sp-4);color:var(--dim);font-size:var(--fs-sm)">'
-      + 'Browse entities below to populate counts, or <button class="btn btn-s btn-xs" onclick="loadHealthDashboard()" style="margin-left:4px">Load Overview</button></div>';
-    document.getElementById('health-panel').style.display = 'block';
+    return;
   }
+  const built = buildHealthFromBrowseCache();
+  if (built) {
+    renderHealth(built);
+    updatePillsFromHealth(built);
+    return;
+  }
+  document.getElementById('health-grid').innerHTML =
+    '<div style="text-align:center;padding:var(--sp-4);color:var(--dim);font-size:var(--fs-sm)">'
+    + 'Click entity pills below to browse data, or <button class="btn btn-s btn-xs" onclick="loadHealthDashboard()" style="margin-left:4px">Load All Counts</button></div>';
+  document.getElementById('health-panel').style.display = 'block';
+}
+
+function buildHealthFromBrowseCache() {
+  const d = {};
+  const map = { remote_networks: 'networks', connectors: 'connectors', resources: 'resources',
+    users: 'users', groups: 'groups', service_accounts: 'service_accounts',
+    devices: 'devices', serial_numbers: 'serial_numbers', security_policies: 'security_policies' };
+  let found = 0;
+  for (const [eKey, hKey] of Object.entries(map)) {
+    const c = S.browseCache[eKey] || cacheGet(eKey);
+    if (c?.count !== undefined) { d[hKey] = { total: c.count }; found++; }
+    else { d[hKey] = { total: 0 }; }
+  }
+  return found > 0 ? d : null;
 }
 
 async function loadHealthDashboard() {
+  const built = buildHealthFromBrowseCache();
+  if (built && Object.values(built).every(v => v.total > 0)) {
+    renderHealth(built); updatePillsFromHealth(built);
+    cacheSet('_health', built);
+    toast('Overview built from cached data', 'success');
+    return;
+  }
   document.getElementById('health-grid').innerHTML =
     ('<div class="health-card"><div class="skeleton skel-block" style="height:60px"></div></div>').repeat(4);
   document.getElementById('health-panel').style.display = 'block';
