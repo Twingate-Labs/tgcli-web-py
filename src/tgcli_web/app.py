@@ -82,7 +82,7 @@ EXPORT_REGISTRY: list[EntityDef] = [
     EntityDef("security_policies","Security Policies",  pol_q.LIST_POLICIES,      "securityPolicies", reason="Read-only API"),
     EntityDef("devices",          "Devices",            dev_q.LIST_DEVICES,       "devices",          reason="Devices self-register"),
     EntityDef("serial_numbers",   "Serial Numbers",     dev_q.LIST_SERIAL_NUMBERS,"serialNumbers",    reason="Managed via device trust"),
-    EntityDef("dns_security",     "DNS Security",       dns_q.SHOW_DNS_PROFILE,   "dnsFilteringProfile",  paginated=False, reason="Requires updated tgcli query"),
+    EntityDef("dns_security",     "DNS Security",       dns_q.SHOW_DNS_PROFILE,   "dnsFilteringProfile",  paginated=False, singleton=True, reason="Separate config flow"),
 ]
 
 ENTITY_MAP = {e.key: e for e in EXPORT_REGISTRY}
@@ -229,8 +229,8 @@ async def capabilities():
     for e in EXPORT_REGISTRY:
         entry = {"key": e.key, "label": e.label}
         exportable.append(entry)
-        if e.paginated:
-            browsable.append(entry)
+        if e.paginated or e.singleton:
+            browsable.append({**entry, "singleton": e.singleton})
         if e.importable:
             importable.append(entry)
         else:
@@ -1139,14 +1139,10 @@ header { border-bottom: 1px solid var(--border); padding: 12px 0; background: va
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); transition: background .3s, box-shadow .3s; }
 .dot.on { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
 .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
-.hdr-btn { background: none; border: 1px solid var(--border); color: var(--dim); min-width: 38px; height: 38px; border-radius: 6px; cursor: pointer; font-size: 18px; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 0 10px; transition: border-color .2s, color .2s; }
-.hdr-btn .btn-label { font-size: 9px; text-transform: uppercase; letter-spacing: .04em; }
+.hdr-btn { background: none; border: 1px solid var(--border); color: var(--dim); width: 38px; height: 38px; border-radius: 6px; cursor: pointer; font-size: 16px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; position: relative; }
 .hdr-btn:hover { border-color: var(--border2); color: var(--text); }
 .hdr-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.hdr-btn { position: relative; }
 .notif-badge { position: absolute; top: -4px; right: -4px; background: var(--err); color: #fff; font-size: 9px; font-weight: 700; min-width: 16px; height: 16px; border-radius: 8px; display: flex; align-items: center; justify-content: center; }
-.btn-disc { background: none; border: 1px solid var(--border); color: var(--dim); padding: 3px 8px; border-radius: 3px; font-size: 10px; cursor: pointer; font-family: var(--sans); transition: border-color .2s, color .2s; letter-spacing: .04em; text-transform: uppercase; }
-.btn-disc:hover { border-color: var(--border2); color: var(--text); }
 
 /* ── Main + Panel ─────────────────────────────────────────── */
 main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
@@ -1402,11 +1398,11 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
         <span class="dot on" id="conn-dot"></span><span class="activity-dot" id="activity-dot"></span>
         <span id="tenant-lbl"></span>
         <span class="readonly-badge" id="ro-badge" style="display:none">Read-only</span>
-        <button class="btn btn-s btn-xs" onclick="disconnect()">Switch</button>
+        <button class="hdr-btn" onclick="disconnect()" title="Switch tenant" aria-label="Switch tenant">&#8644;</button>
       </div>
       <button class="hdr-btn" onclick="openSettings()" title="Settings" aria-label="Settings" style="display:none" id="settings-btn">&#9881;</button>
       <button class="hdr-btn" onclick="showHelp()" title="Help" aria-label="Help" id="help-btn" style="display:none">?</button>
-      <button class="hdr-btn" id="theme-btn" onclick="cycleTheme()" title="Toggle theme" aria-label="Toggle theme">&#9789; Dark</button>
+      <button class="hdr-btn" id="theme-btn" onclick="cycleTheme()" title="Dark" aria-label="Toggle theme">&#9789;</button>
     </div>
   </div>
 </header>
@@ -1510,7 +1506,8 @@ function esc(s) { const d = document.createElement('div'); d.textContent = s; re
 
 /* ── Theme ─────────────────────────────────────────────────── */
 const THEMES = ['dark', 'light', 'accessible'];
-const THEME_LABELS = { dark: '&#9789; Dark', light: '&#9788; Light', accessible: '&#9683; Contrast' };
+const THEME_ICONS = { dark: '&#9789;', light: '&#9788;', accessible: '&#9683;' };
+const THEME_NAMES = { dark: 'Dark', light: 'Light', accessible: 'Contrast' };
 function initTheme() {
   const saved = localStorage.getItem('tg-theme');
   if (saved && THEMES.includes(saved)) applyTheme(saved);
@@ -1519,7 +1516,9 @@ function initTheme() {
 function applyTheme(t) {
   if (t === 'dark') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
-  document.getElementById('theme-btn').innerHTML = THEME_LABELS[t] || THEME_LABELS.dark;
+  const btn = document.getElementById('theme-btn');
+  btn.innerHTML = THEME_ICONS[t] || THEME_ICONS.dark;
+  btn.title = THEME_NAMES[t] || 'Dark';
   localStorage.setItem('tg-theme', t);
 }
 function cycleTheme() {
