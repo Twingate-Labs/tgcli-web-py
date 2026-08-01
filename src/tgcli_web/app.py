@@ -1169,7 +1169,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .connect-loading .btn-p::after { content: ' ...'; }
 .conn-sep { text-align: center; color: var(--dim); font-size: 11px; margin: var(--sp-3) 0; text-transform: uppercase; letter-spacing: .1em; }
 .conn-form { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
-.conn-form input { flex: 1; min-width: 140px; background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: 4px; font-family: var(--mono); font-size: 13px; transition: border-color .2s; }
+.conn-form input, .conn-form select { flex: 1; min-width: 140px; background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: 4px; font-family: var(--mono); font-size: 13px; transition: border-color .2s; }
 .conn-form input:focus { border-color: var(--accent); outline: 2px solid transparent; }
 .conn-form input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
@@ -1798,7 +1798,8 @@ function showBrowseTable(d) {
     tbl.innerHTML = h;
     updateStatusLine(1, 1, d.label);
   } else {
-    S.sortCol = null; S.sortAsc = true; S.browsePage = 0;
+    if (!S.sortCol) { S.sortCol = null; S.sortAsc = true; }
+    S.browsePage = 0;
     renderPagedTable(d);
   }
 
@@ -1820,7 +1821,10 @@ function renderPagedTable(d) {
     h += '<tr data-idx="' + (start + i) + '" style="cursor:pointer">'; d.columns.forEach(c => { h += '<td>' + renderCell(row[c.key]) + '</td>'; }); h += '</tr>';
   });
   h += '</tbody>'; tbl.innerHTML = h;
-  tbl.querySelectorAll('th.sortable').forEach(th => th.addEventListener('click', () => sortTable(th.dataset.col)));
+  tbl.querySelectorAll('th.sortable').forEach(th => {
+    th.addEventListener('click', () => sortTable(th.dataset.col));
+    if (th.dataset.col === S.sortCol) th.classList.add(S.sortAsc ? 'sort-asc' : 'sort-desc');
+  });
   tbl.querySelectorAll('tbody tr').forEach(tr => tr.addEventListener('click', () => openDetail(parseInt(tr.dataset.idx))));
   const totalPages = Math.ceil(d.rows.length / S.pageSize);
   const end = Math.min(start + S.pageSize, d.rows.length);
@@ -2013,11 +2017,8 @@ function sortTable(col) {
     if (typeof va === 'number' && typeof vb === 'number') return S.sortAsc ? va - vb : vb - va;
     return S.sortAsc ? String(va).localeCompare(String(vb)) : String(vb).localeCompare(String(va));
   });
-  showBrowseTable(S.browseData);
-  document.querySelectorAll('.data-table th').forEach(th => {
-    th.classList.remove('sort-asc', 'sort-desc');
-    if (th.dataset.col === col) th.classList.add(S.sortAsc ? 'sort-asc' : 'sort-desc');
-  });
+  S.browsePage = 0;
+  renderPagedTable(S.browseData);
 }
 
 /* ── Global Search ────────────────────────────────────────── */
