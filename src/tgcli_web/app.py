@@ -1749,6 +1749,19 @@ function renderPicker() {
     btn.textContent = rv.label; btn.onclick = () => loadRelView(rv);
     el.appendChild(btn);
   });
+  restoreBadgesFromCache();
+}
+
+function restoreBadgesFromCache() {
+  document.querySelectorAll('.entity-pill').forEach(pill => {
+    const key = pill.dataset.key;
+    if (pill.querySelector('.badge')) return;
+    const cached = cacheGet(key);
+    if (cached && cached.count && !cached.singleton) {
+      const b = document.createElement('span'); b.className = 'badge'; b.textContent = cached.count;
+      pill.appendChild(b);
+    }
+  });
 }
 
 async function loadEntity(key) {
