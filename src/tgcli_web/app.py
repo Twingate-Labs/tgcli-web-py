@@ -542,6 +542,35 @@ async def rel_user_network(session: str = Query(...)):
             "rows": rows, "count": len(rows), "view": "relationship"}
 
 
+@app.get("/api/relationships/user-resource")
+async def rel_user_resource(session: str = Query(...), email: str = Query("")):
+    client = _make_client(session)
+    try:
+        pages = await asyncio.to_thread(
+            client.paginate, map_q.LIST_USER_RN_MAPPINGS, lambda c: {"cursor": c}, "users")
+        users = _nodes(pages)
+    except (TwingateAuthError, TwingateAPIError, Exception) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+    rows: list[dict] = []
+    for u in users:
+        if email and u.get("email", "").lower() != email.lower():
+            continue
+        user_display = f"{u.get('firstName', '')} {u.get('lastName', '')}".strip()
+        for ge in (u.get("groups") or {}).get("edges", []):
+            grp = ge.get("node", {})
+            for re in (grp.get("resources") or {}).get("edges", []):
+                rn = re.get("node", {})
+                rows.append({
+                    "user": user_display, "email": u.get("email", ""),
+                    "group": grp.get("name", ""), "resource": rn.get("name", ""),
+                    "network": (rn.get("remoteNetwork") or {}).get("name", ""),
+                })
+    columns = [{"key": "email", "label": "User"}, {"key": "group", "label": "Via Group"},
+               {"key": "resource", "label": "Resource"}, {"key": "network", "label": "Network"}]
+    return {"entity": "_rel_user_resource", "label": "User → Resource", "columns": columns,
+            "rows": rows, "count": len(rows), "view": "relationship"}
+
+
 @app.get("/api/relationships/resource-connectivity")
 async def rel_resource_connectivity(session: str = Query(...)):
     client = _make_client(session)
@@ -1591,6 +1620,7 @@ function closeModal() { document.getElementById('modal').classList.remove('open'
 /* ── Browse ────────────────────────────────────────────────── */
 const REL_VIEWS = [
   { key: '_rel_user_network', label: 'User → Network', url: '/api/relationships/user-network' },
+  { key: '_rel_user_resource', label: 'User → Resource', url: '/api/relationships/user-resource' },
   { key: '_rel_connectivity', label: 'Connectivity', url: '/api/relationships/resource-connectivity' },
 ];
 function renderPicker() {
