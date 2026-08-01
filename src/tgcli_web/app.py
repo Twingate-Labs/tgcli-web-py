@@ -1166,7 +1166,7 @@ header { border-bottom: 1px solid var(--border); padding: 12px 0; background: va
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); transition: background .3s, box-shadow .3s; }
 .dot.on { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
 .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
-.hdr-btn { background: none; border: 1px solid var(--border); color: var(--dim); width: 38px; height: 38px; border-radius: 6px; cursor: pointer; font-size: 16px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; position: relative; }
+.hdr-btn { background: none; border: 1px solid var(--border); color: var(--dim); min-width: 40px; height: 40px; border-radius: 6px; cursor: pointer; font-size: 20px; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; position: relative; padding: 0 6px; }
 .hdr-btn:hover { border-color: var(--border2); color: var(--text); }
 .hdr-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .notif-badge { position: absolute; top: -4px; right: -4px; background: var(--err); color: #fff; font-size: 9px; font-weight: 700; min-width: 16px; height: 16px; border-radius: 8px; display: flex; align-items: center; justify-content: center; }
