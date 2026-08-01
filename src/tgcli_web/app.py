@@ -1406,12 +1406,13 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 /* ── Modal ─────────────────────────────────────────────────── */
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,.6); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: 100; opacity: 0; transition: opacity .2s; pointer-events: none; }
 .modal.open { opacity: 1; pointer-events: auto; }
-.modal-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: var(--sp-5); max-width: 640px; width: 90%; max-height: 85vh; overflow-y: auto; box-shadow: var(--shadow); transform: scale(.95); transition: transform .2s; }
+.modal-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); max-width: 640px; width: 90%; max-height: 85vh; box-shadow: var(--shadow); transform: scale(.95); transition: transform .2s; display: flex; flex-direction: column; }
+.modal-body { flex: 1; overflow-y: auto; padding: 0 var(--sp-5); }
 .modal.open .modal-box { transform: scale(1); }
-.modal-box h3 { font-size: 15px; color: var(--bright); margin-bottom: var(--sp-4); }
-.modal-body { font-size: 13px; line-height: 1.6; margin-bottom: var(--sp-4); }
+.modal-box h3 { font-size: 15px; color: var(--bright); padding: var(--sp-5) var(--sp-5) var(--sp-3); margin: 0; }
+.modal-body { font-size: 13px; line-height: 1.6; }
 .modal-body .w { color: var(--warn); font-weight: 600; margin-top: var(--sp-2); display: block; font-size: 13px; }
-.modal-acts { display: flex; justify-content: flex-end; gap: var(--sp-2); }
+.modal-acts { display: flex; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-3) var(--sp-5) var(--sp-5); border-top: 1px solid var(--border); flex-shrink: 0; }
 .actions { text-align: center; padding: var(--sp-4) 0; }
 
 /* ── Diff Review ──────────────────────────────────────────── */
