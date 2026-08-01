@@ -82,7 +82,7 @@ EXPORT_REGISTRY: list[EntityDef] = [
     EntityDef("security_policies","Security Policies",  pol_q.LIST_POLICIES,      "securityPolicies", reason="Read-only API"),
     EntityDef("devices",          "Devices",            dev_q.LIST_DEVICES,       "devices",          reason="Devices self-register"),
     EntityDef("serial_numbers",   "Serial Numbers",     dev_q.LIST_SERIAL_NUMBERS,"serialNumbers",    reason="Managed via device trust"),
-    EntityDef("dns_security",     "DNS Security",       dns_q.SHOW_DNS_PROFILE,   "dnsFilteringProfile",  paginated=False, singleton=True, reason="Separate config flow"),
+    EntityDef("dns_security",     "DNS Security",       dns_q.SHOW_DNS_PROFILE,   "dnsFilteringProfile",  paginated=False, reason="Requires updated tgcli query"),
 ]
 
 ENTITY_MAP = {e.key: e for e in EXPORT_REGISTRY}
@@ -229,8 +229,8 @@ async def capabilities():
     for e in EXPORT_REGISTRY:
         entry = {"key": e.key, "label": e.label}
         exportable.append(entry)
-        if e.paginated or e.singleton:
-            browsable.append({**entry, "singleton": e.singleton})
+        if e.paginated:
+            browsable.append(entry)
         if e.importable:
             importable.append(entry)
         else:
@@ -627,16 +627,6 @@ async def get_versions():
         except Exception:
             versions[pkg] = "unknown"
     return versions
-
-
-@app.post("/api/restart")
-async def restart_server():
-    import os, signal
-    async def _restart():
-        await asyncio.sleep(1)
-        os.kill(os.getpid(), signal.SIGTERM)
-    asyncio.create_task(_restart())
-    return {"ok": True, "message": "Server restarting..."}
 
 
 _request_config: dict[str, dict[str, int]] = {}
@@ -1149,10 +1139,12 @@ header { border-bottom: 1px solid var(--border); padding: 12px 0; background: va
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); transition: background .3s, box-shadow .3s; }
 .dot.on { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
 .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
-.hdr-btn { background: none; border: 1px solid var(--border); color: var(--dim); min-width: 34px; height: 34px; border-radius: 6px; cursor: pointer; font-size: 13px; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 0 8px; transition: border-color .2s, color .2s; }
+.hdr-btn { background: none; border: 1px solid var(--border); color: var(--dim); min-width: 38px; height: 38px; border-radius: 6px; cursor: pointer; font-size: 18px; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 0 10px; transition: border-color .2s, color .2s; }
 .hdr-btn .btn-label { font-size: 9px; text-transform: uppercase; letter-spacing: .04em; }
 .hdr-btn:hover { border-color: var(--border2); color: var(--text); }
 .hdr-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hdr-btn { position: relative; }
+.notif-badge { position: absolute; top: -4px; right: -4px; background: var(--err); color: #fff; font-size: 9px; font-weight: 700; min-width: 16px; height: 16px; border-radius: 8px; display: flex; align-items: center; justify-content: center; }
 .btn-disc { background: none; border: 1px solid var(--border); color: var(--dim); padding: 3px 8px; border-radius: 3px; font-size: 10px; cursor: pointer; font-family: var(--sans); transition: border-color .2s, color .2s; letter-spacing: .04em; text-transform: uppercase; }
 .btn-disc:hover { border-color: var(--border2); color: var(--text); }
 
@@ -1494,7 +1486,7 @@ const S = {
   caps: null, expId: null, impFid: null, impManifest: null, impDiff: null,
   browseEntity: null, browseData: null, browseCache: {}, browseRaw: {},
   heartbeatId: null, sortCol: null, sortAsc: true, readOnly: false, browsePage: 0, pageSize: 50,
-  auditLog: []
+  auditLog: [], notifications: []
 };
 
 /* ── Init ──────────────────────────────────────────────────── */
@@ -1518,7 +1510,7 @@ function esc(s) { const d = document.createElement('div'); d.textContent = s; re
 
 /* ── Theme ─────────────────────────────────────────────────── */
 const THEMES = ['dark', 'light', 'accessible'];
-const THEME_LABELS = { dark: '&#9789; Dark', light: '&#9788; Light', accessible: '&#9854; A11y' };
+const THEME_LABELS = { dark: '&#9789; Dark', light: '&#9788; Light', accessible: '&#9683; Contrast' };
 function initTheme() {
   const saved = localStorage.getItem('tg-theme');
   if (saved && THEMES.includes(saved)) applyTheme(saved);
@@ -1554,21 +1546,38 @@ async function loadSessions() {
     const r = await fetch('/api/sessions'); const ss = await r.json();
     const el = document.getElementById('sess-list');
     if (!ss.length) { el.innerHTML = '<div class="conn-label">No saved sessions</div>'; return; }
-    el.innerHTML = '<div class="conn-label">Saved sessions</div><div class="sess-pills" id="sess-pills"></div>';
-    const container = document.getElementById('sess-pills');
+    el.innerHTML = '<div class="conn-label">Saved sessions</div>'
+      + '<div class="conn-form">'
+      + '<select id="sess-sel" aria-label="Saved sessions"></select>'
+      + '<button class="btn btn-p" onclick="connFromDropdown()">Connect</button>'
+      + '<button class="btn btn-s btn-xs" id="del-sess-btn" onclick="delFromDropdown()" style="display:none" title="Delete session">&times;</button>'
+      + '</div>';
+    const sel = document.getElementById('sess-sel');
+    sel.innerHTML = '<option value="">Select a session...</option>';
     ss.forEach(s => {
-      const pill = document.createElement('div');
-      pill.className = 'sess-pill';
-      pill.dataset.name = s.name;
-      pill.dataset.tenant = s.tenant;
-      pill.title = 'Click to connect to ' + s.tenant;
+      const opt = document.createElement('option');
+      opt.value = s.name; opt.dataset.tenant = s.tenant;
       const showTenant = s.name.toLowerCase() !== s.tenant.toLowerCase();
-      pill.innerHTML = esc(s.name) + (showTenant ? ' <span class="tenant">' + esc(s.tenant) + '</span>' : '') + '<span class="x">&times;</span>';
-      pill.addEventListener('click', () => connSession(s.name, s.tenant));
-      pill.querySelector('.x').addEventListener('click', e => { e.stopPropagation(); delSession(s.name); });
-      container.appendChild(pill);
+      opt.textContent = s.name + (showTenant ? ' (' + s.tenant + ')' : '');
+      sel.appendChild(opt);
+    });
+    sel.addEventListener('change', () => {
+      document.getElementById('del-sess-btn').style.display = sel.value ? 'inline-block' : 'none';
     });
   } catch (e) { console.error(e); }
+}
+
+function connFromDropdown() {
+  const sel = document.getElementById('sess-sel');
+  if (!sel.value) return;
+  const opt = sel.selectedOptions[0];
+  connSession(sel.value, opt.dataset.tenant);
+}
+
+function delFromDropdown() {
+  const sel = document.getElementById('sess-sel');
+  if (!sel.value) return;
+  delSession(sel.value);
 }
 
 async function connSession(name, tenant) {
@@ -1647,7 +1656,7 @@ function disconnect() {
   setConnected(false);
 }
 
-function goHome() { if (S.connected) disconnect(); }
+function goHome() { window.location.href = '/'; }
 
 async function heartbeat() {
   if (!S.session) return;
@@ -1735,7 +1744,7 @@ function cleanError(msg) {
 
 function showBrowseError(msg) {
   msg = cleanError(msg);
-  setActivity('error');
+  setActivity('error', msg);
   document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'none';
   document.getElementById('browse-empty').style.display = 'none';
@@ -1744,10 +1753,21 @@ function showBrowseError(msg) {
   toast(msg);
 }
 
-function setActivity(state) {
+function setActivity(state, msg) {
   const dot = document.getElementById('activity-dot');
   dot.className = 'activity-dot' + (state ? ' ' + state : '');
-  if (state === 'error') setTimeout(() => { if (dot.classList.contains('error')) dot.className = 'activity-dot'; }, 5000);
+  if (state === 'error' && msg) {
+    S.notifications.push({ time: new Date().toLocaleTimeString(), msg: msg });
+    updateNotifBadge();
+  }
+}
+function updateNotifBadge() {
+  const btn = document.getElementById('settings-btn');
+  let badge = btn.querySelector('.notif-badge');
+  if (S.notifications.length > 0) {
+    if (!badge) { badge = document.createElement('span'); badge.className = 'notif-badge'; btn.appendChild(badge); }
+    badge.textContent = S.notifications.length;
+  } else if (badge) { badge.remove(); }
 }
 
 function showBrowseTable(d) {
@@ -2084,6 +2104,10 @@ async function openSettings() {
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Safety</div>'
     + '<label style="cursor:pointer;font-size:13px;color:var(--text);display:flex;align-items:center;gap:var(--sp-2)">'
     + '<input type="checkbox" id="cfg-readonly" ' + (S.readOnly?'checked':'') + ' style="accent-color:var(--accent)"> Read-only mode <span style="font-size:11px;color:var(--dim)">(disables Import and session delete)</span></label></div>'
+    + (S.notifications.length ? '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
+    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Recent Errors <button class="btn btn-s btn-xs" onclick="S.notifications=[];updateNotifBadge();openSettings()" style="margin-left:var(--sp-2)">Clear</button></div>'
+    + S.notifications.slice(-5).map(n => '<div style="font-family:var(--mono);font-size:11px;padding:var(--sp-1) 0;border-bottom:1px solid rgba(128,128,128,.1)"><span style="color:var(--dim)">' + esc(n.time) + '</span> <span style="color:var(--err)">' + esc(n.msg) + '</span></div>').join('')
+    + '</div>' : '')
     + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Versions</div>'
     + '<div style="font-family:var(--mono);font-size:12px;display:flex;gap:var(--sp-4);margin-bottom:var(--sp-3)">'
@@ -2092,7 +2116,6 @@ async function openSettings() {
     + '<div style="display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap">'
     + '<button class="btn btn-s btn-xs" id="update-check-btn" onclick="checkUpdates()">Check for Updates</button>'
     + '<button class="btn btn-s btn-xs" id="update-run-btn" onclick="runUpdate()" style="display:none">Update Now</button>'
-    + '<button class="btn btn-s btn-xs" id="restart-btn" onclick="restartServer()" style="display:none">Restart Server</button>'
     + '<span id="update-status" style="font-size:11px;color:var(--dim)"></span></div></div>', [
     { label: 'Cancel', cls: 'btn-s', action: closeModal },
     { label: 'Save', cls: 'btn-p', action: saveSettings }
@@ -2129,21 +2152,12 @@ async function runUpdate() {
     const r = await fetch('/api/update', { method: 'POST' });
     const d = await r.json();
     if (d.ok) {
-      status.textContent = 'Updated. Restart to apply.'; status.style.color = 'var(--accent)';
-      document.getElementById('restart-btn').style.display = 'inline-block';
+      status.innerHTML = 'Updated. Restart server to apply: <code style="background:var(--input);padding:2px 6px;border-radius:3px">tgcli-web serve</code>';
+      status.style.color = 'var(--accent)';
     } else { status.textContent = d.error || 'Update failed'; status.style.color = 'var(--err)'; }
   } catch (e) { status.textContent = e.message; status.style.color = 'var(--err)'; }
 }
 
-async function restartServer() {
-  document.getElementById('restart-btn').disabled = true;
-  document.getElementById('update-status').textContent = 'Restarting...';
-  try { await fetch('/api/restart', { method: 'POST' }); } catch(e) {}
-  setTimeout(() => { document.getElementById('update-status').textContent = 'Reconnecting...'; }, 2000);
-  const check = setInterval(async () => {
-    try { const r = await fetch('/'); if (r.ok) { clearInterval(check); location.reload(); } } catch(e) {}
-  }, 3000);
-}
 function saveSettings() {
   const cfg = {
     session: S.session || '',
