@@ -354,6 +354,47 @@ async def browse_entity(entity_key: str, session: str = Query(...)):
             "rows": rows, "count": len(rows), "singleton": entity.singleton}
 
 
+@app.get("/api/browse/{entity_key}/stream")
+async def browse_entity_stream(entity_key: str, session: str = Query(...)):
+    entity = ENTITY_MAP.get(entity_key)
+    if not entity or not entity.paginated:
+        return JSONResponse({"error": f"Not streamable: {entity_key}"}, status_code=400)
+    return StreamingResponse(
+        _browse_stream(entity, session), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+async def _browse_stream(entity: EntityDef, session: str) -> AsyncGenerator[str, None]:
+    client = _make_client(session)
+    all_nodes: list[dict] = []
+    cursor = "0"
+    has_next = True
+    page_num = 0
+    yield _sse({"type": "start", "entity": entity.key, "label": entity.label})
+    try:
+        while has_next:
+            page_num += 1
+            result = await asyncio.to_thread(
+                client.execute, entity.query, {"cursor": cursor})
+            page_data = result["data"][entity.data_key]
+            edges = page_data["edges"]
+            nodes = [e["node"] for e in edges]
+            all_nodes.extend(nodes)
+            page_info = page_data["pageInfo"]
+            has_next = page_info.get("hasNextPage", False)
+            if has_next:
+                cursor = page_info["endCursor"]
+            yield _sse({"type": "progress", "page": page_num, "items": len(all_nodes),
+                        "has_more": has_next})
+    except Exception as exc:
+        yield _sse({"type": "error", "message": str(exc)})
+        return
+    rows = [_flatten_node(n) for n in all_nodes]
+    columns = _auto_columns(rows, entity.key)
+    yield _sse({"type": "complete", "entity": entity.key, "label": entity.label,
+                "columns": columns, "rows": rows, "count": len(rows)})
+
+
 @app.get("/api/export/stream")
 async def export_stream(session: str = Query(...)):
     return StreamingResponse(
@@ -1823,23 +1864,44 @@ async function loadEntity(key) {
   document.getElementById('browse-empty').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'block';
   const loadStart = Date.now();
-  const loadTimer = setInterval(() => {
-    const elapsed = Math.round((Date.now() - loadStart) / 1000);
-    const lbl = document.querySelector('#browse-loading .ename');
-    if (lbl) {
-      if (elapsed < 5) lbl.textContent = 'Fetching data...';
-      else if (elapsed < 15) lbl.textContent = 'Fetching data... ' + elapsed + 's (loading pages)';
-      else lbl.textContent = 'Fetching data... ' + elapsed + 's (large dataset — this may take a minute)';
+  const lbl = document.querySelector('#browse-loading .ename');
+  if (lbl) lbl.textContent = 'Fetching data...';
+  const entity = S.caps?.browsable?.find(e => e.key === key);
+  const isSingleton = entity?.singleton;
+
+  if (isSingleton) {
+    try {
+      const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
+      const d = await r.json();
+      if (!r.ok) { showBrowseError(d.error || 'Failed'); return; }
+      S.browseData = d; S.browseCache[key] = d; cacheSet(key, d); showBrowseTable(d); pushUrl();
+    } catch (e) { showBrowseError(e.message); }
+    finally { document.getElementById('browse-loading').style.display = 'none'; }
+    return;
+  }
+
+  const cacheTTL = getCacheTTL();
+  const rateLimit = parseInt(localStorage.getItem('tg-cache-ttl-reads')) || 60;
+  const es = new EventSource('/api/browse/' + key + '/stream?session=' + encodeURIComponent(S.session));
+  es.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if (d.type === 'progress' && lbl) {
+      const elapsed = Math.round((Date.now() - loadStart) / 1000);
+      lbl.innerHTML = 'Fetching ' + esc(S.browseEntity) + '... <strong>' + elapsed + 's</strong> &mdash; '
+        + 'page ' + d.page + ', <strong>' + d.items + '</strong> items loaded'
+        + (d.has_more ? '' : ' (finalizing)');
+    } else if (d.type === 'complete') {
+      es.close();
+      document.getElementById('browse-loading').style.display = 'none';
+      S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
+      cacheSet(key, d); showBrowseTable(d); pushUrl();
+    } else if (d.type === 'error') {
+      es.close();
+      document.getElementById('browse-loading').style.display = 'none';
+      showBrowseError(d.message);
     }
-  }, 1000);
-  try {
-    const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
-    const d = await r.json();
-    if (!r.ok) { showBrowseError(d.error || 'Failed to load'); return; }
-    S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
-    cacheSet(key, d); showBrowseTable(d); pushUrl();
-  } catch (e) { showBrowseError(e.message); }
-  finally { clearInterval(loadTimer); document.getElementById('browse-loading').style.display = 'none'; }
+  };
+  es.onerror = () => { es.close(); document.getElementById('browse-loading').style.display = 'none'; showBrowseError('Connection lost during fetch'); };
 }
 
 function cleanError(msg) {
