@@ -1398,11 +1398,6 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .help-tip::after { content: ''; position: absolute; bottom: -6px; left: 20px; border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 6px solid var(--accent); }
 .help-tip .ht-dismiss { background: rgba(0,0,0,.2); border: none; color: #000; font-size: 10px; padding: 2px 8px; border-radius: 3px; cursor: pointer; margin-top: 4px; float: right; }
 
-/* ── Request Activity ──────────────────────────────────────── */
-.activity-dot { width: 6px; height: 6px; border-radius: 50%; background: transparent; transition: background .3s; display: inline-block; margin-left: -4px; margin-right: 4px; }
-.activity-dot.active { background: var(--info); animation: pulse .8s ease-in-out infinite; }
-.activity-dot.error { background: var(--err); }
-.activity-dot.warn { background: var(--warn); }
 .browse-error { text-align: center; padding: var(--sp-5); color: var(--dim); }
 .browse-error .be-msg { margin-bottom: var(--sp-3); font-family: var(--mono); font-size: 12px; color: var(--err); }
 
@@ -1436,7 +1431,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
         <div class="search-results" id="gs-results"></div>
       </div>
       <div class="hdr-status" id="hdr-status" style="display:none">
-        <span class="dot on" id="conn-dot"></span><span class="activity-dot" id="activity-dot"></span>
+        <span class="dot on" id="conn-dot"></span>
         <span id="tenant-lbl"></span>
         <span class="readonly-badge" id="ro-badge" style="display:none">Read-only</span>
         <button class="hdr-btn" onclick="disconnect()" title="Switch tenant" aria-label="Switch tenant">&#8644;</button>
@@ -1761,18 +1756,19 @@ async function loadEntity(key) {
   S.browseEntity = key;
   document.getElementById('search-input').value = '';
   document.getElementById('browse-error').style.display = 'none';
-  if (S.browseCache[key]) { S.browseData = S.browseCache[key]; showBrowseTable(S.browseData); return; }
-  document.getElementById('browse-content').style.display = 'none';
+  const cached = S.browseCache[key] || cacheGet(key);
+  if (cached && !cached._stale) { S.browseData = cached; S.browseCache[key] = cached; showBrowseTable(cached); pushUrl(); return; }
+  if (cached) { S.browseData = cached; showBrowseTable(cached); }
+  document.getElementById('browse-content').style.display = cached ? 'block' : 'none';
   document.getElementById('browse-empty').style.display = 'none';
-  document.getElementById('browse-loading').style.display = 'block';
-  setActivity('active');
+  if (!cached) document.getElementById('browse-loading').style.display = 'block';
   try {
     const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
     const d = await r.json();
     if (!r.ok) { showBrowseError(d.error || 'Failed to load'); return; }
-    S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows; showBrowseTable(d); pushUrl();
-    setActivity('');
-  } catch (e) { showBrowseError(e.message); }
+    S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
+    cacheSet(key, d); showBrowseTable(d); pushUrl();
+  } catch (e) { if (!cached) showBrowseError(e.message); else toast(e.message); }
   finally { document.getElementById('browse-loading').style.display = 'none'; }
 }
 
@@ -1792,7 +1788,7 @@ function cleanError(msg) {
 
 function showBrowseError(msg) {
   msg = cleanError(msg);
-  setActivity('error', msg);
+  addNotification(msg);
   document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'none';
   document.getElementById('browse-empty').style.display = 'none';
@@ -1801,13 +1797,39 @@ function showBrowseError(msg) {
   toast(msg);
 }
 
-function setActivity(state, msg) {
-  const dot = document.getElementById('activity-dot');
-  dot.className = 'activity-dot' + (state ? ' ' + state : '');
-  if (state === 'error' && msg) {
-    S.notifications.push({ time: new Date().toLocaleTimeString(), msg: msg });
-    updateNotifBadge();
-  }
+/* ── localStorage Cache ────────────────────────────────────── */
+const CACHE_TTL = 5 * 60 * 1000;
+function cacheKey(entity) { return 'tg-browse-' + S.session + '-' + entity; }
+function cacheGet(entity) {
+  try {
+    const raw = localStorage.getItem(cacheKey(entity));
+    if (!raw) return null;
+    const cached = JSON.parse(raw);
+    cached._age = Date.now() - cached.fetchedAt;
+    cached._stale = cached._age > CACHE_TTL;
+    return cached;
+  } catch(e) { return null; }
+}
+function cacheSet(entity, data) {
+  try {
+    const entry = { ...data, fetchedAt: Date.now() };
+    localStorage.setItem(cacheKey(entity), JSON.stringify(entry));
+    const keys = Object.keys(localStorage).filter(k => k.startsWith('tg-browse-'));
+    if (keys.length > 20) localStorage.removeItem(keys[0]);
+  } catch(e) {}
+}
+function cacheClear(entity) { localStorage.removeItem(cacheKey(entity)); }
+function relativeTime(ms) {
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return sec + 's ago';
+  const min = Math.round(sec / 60);
+  if (min < 60) return min + 'm ago';
+  return Math.round(min / 60) + 'h ago';
+}
+
+function addNotification(msg) {
+  S.notifications.push({ time: new Date().toLocaleTimeString(), msg: msg });
+  updateNotifBadge();
 }
 function updateNotifBadge() {
   const btn = document.getElementById('settings-btn');
@@ -1851,7 +1873,11 @@ function showBrowseTable(d) {
     renderPagedTable(d);
   }
 
-  document.getElementById('browse-ts').textContent = 'fetched ' + new Date().toLocaleTimeString();
+  const age = d.fetchedAt ? Date.now() - d.fetchedAt : 0;
+  const tsEl = document.getElementById('browse-ts');
+  if (age > CACHE_TTL) { tsEl.innerHTML = '<span style="color:var(--warn)">' + relativeTime(age) + ' (stale)</span>'; }
+  else if (age > 0) { tsEl.textContent = relativeTime(age); }
+  else { tsEl.textContent = 'just now'; }
   const pill = document.querySelector('.entity-pill[data-key="' + d.entity + '"]');
   if (pill && !pill.querySelector('.badge') && !d.singleton) {
     const b = document.createElement('span'); b.className = 'badge'; b.textContent = d.count; pill.appendChild(b);
@@ -1926,15 +1952,15 @@ async function loadRelView(rv) {
   document.querySelectorAll('.entity-pill').forEach(p => p.classList.toggle('on', p.dataset.key === rv.key));
   S.browseEntity = rv.key;
   document.getElementById('search-input').value = '';
-  if (S.browseCache[rv.key]) { S.browseData = S.browseCache[rv.key]; showBrowseTable(S.browseData); return; }
-  document.getElementById('browse-content').style.display = 'none';
+  const cached = S.browseCache[rv.key] || cacheGet(rv.key);
+  if (cached && !cached._stale) { S.browseData = cached; S.browseCache[rv.key] = cached; showBrowseTable(cached); return; }
+  if (!cached) { document.getElementById('browse-content').style.display = 'none'; document.getElementById('browse-loading').style.display = 'block'; }
   document.getElementById('browse-empty').style.display = 'none';
-  document.getElementById('browse-loading').style.display = 'block';
   try {
     const r = await fetch(rv.url + '?session=' + encodeURIComponent(S.session));
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Failed'); return; }
-    S.browseData = d; S.browseCache[rv.key] = d; showBrowseTable(d);
+    S.browseData = d; S.browseCache[rv.key] = d; cacheSet(rv.key, d); showBrowseTable(d);
   } catch (e) { toast(e.message); }
   finally { document.getElementById('browse-loading').style.display = 'none'; }
 }
@@ -1943,6 +1969,7 @@ async function loadRelView(rv) {
 function refreshEntity() {
   if (!S.browseEntity) return;
   delete S.browseCache[S.browseEntity];
+  cacheClear(S.browseEntity);
   const rv = REL_VIEWS.find(r => r.key === S.browseEntity);
   if (rv) loadRelView(rv); else loadEntity(S.browseEntity);
 }
