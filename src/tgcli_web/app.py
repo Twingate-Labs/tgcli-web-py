@@ -1891,7 +1891,10 @@ async function loadEntity(key) {
     const d = JSON.parse(e.data);
     if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
-      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + d.items + ' items loaded';
+      const cachedTotal = cacheGet(key)?.count || cacheGet('_health')?.[ ENTITY_TO_HEALTH[key] ]?.total;
+      const totalStr = cachedTotal ? ' of ~' + cachedTotal : '';
+      const pct = cachedTotal ? ' (' + Math.round(d.items / cachedTotal * 100) + '%)' : '';
+      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + d.items + totalStr + ' items loaded' + pct;
       updateBanner(msg);
       const lbl2 = document.querySelector('#browse-loading .ename');
       if (lbl2) lbl2.innerHTML = msg;
