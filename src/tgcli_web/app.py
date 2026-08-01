@@ -1610,7 +1610,7 @@ const S = {
   session: null, tenant: null, connected: false,
   caps: null, expId: null, impFid: null, impManifest: null, impDiff: null,
   browseEntity: null, browseData: null, browseCache: {}, browseRaw: {},
-  heartbeatId: null, sortCol: null, sortAsc: true, readOnly: false, browsePage: 0, pageSize: 50,
+  heartbeatId: null, sortCol: null, sortAsc: true, readOnly: false, browsePage: 0, pageSize: 50, activeFetches: 0,
   auditLog: [], notifications: []
 };
 
@@ -1863,16 +1863,13 @@ async function loadEntity(key) {
   const cached = S.browseCache[key] || cacheGet(key);
   if (cached) {
     S.browseData = cached; S.browseCache[key] = cached; showBrowseTable(cached); pushUrl();
-    document.getElementById('fetch-banner').style.display = 'none';
     return;
   }
   document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-empty').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'block';
   const loadStart = Date.now();
-  const banner = document.getElementById('fetch-banner');
-  const bannerText = document.getElementById('fetch-banner-text');
-  banner.style.display = 'flex'; bannerText.textContent = 'Fetching data...';
+  showBanner('Fetching data...');
   const entity = S.caps?.browsable?.find(e => e.key === key);
   const isSingleton = entity?.singleton;
 
@@ -1883,7 +1880,7 @@ async function loadEntity(key) {
       if (!r.ok) { showBrowseError(d.error || 'Failed'); return; }
       S.browseData = d; S.browseCache[key] = d; cacheSet(key, d); showBrowseTable(d); pushUrl();
     } catch (e) { showBrowseError(e.message); }
-    finally { document.getElementById('browse-loading').style.display = 'none'; banner.style.display = 'none'; }
+    finally { document.getElementById('browse-loading').style.display = 'none'; hideBanner(); }
     return;
   }
 
@@ -1895,23 +1892,23 @@ async function loadEntity(key) {
     if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
       const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + d.items + ' items loaded';
-      bannerText.innerHTML = msg;
+      updateBanner(msg);
       const lbl2 = document.querySelector('#browse-loading .ename');
       if (lbl2) lbl2.innerHTML = msg;
     } else if (d.type === 'complete') {
       es.close();
       document.getElementById('browse-loading').style.display = 'none';
-      banner.style.display = 'none';
+      hideBanner();
       S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
       cacheSet(key, d); showBrowseTable(d); pushUrl();
     } else if (d.type === 'error') {
       es.close();
       document.getElementById('browse-loading').style.display = 'none';
-      banner.style.display = 'none';
+      hideBanner();
       showBrowseError(d.message);
     }
   };
-  es.onerror = () => { es.close(); document.getElementById('browse-loading').style.display = 'none'; banner.style.display = 'none'; showBrowseError('Connection lost during fetch'); };
+  es.onerror = () => { es.close(); document.getElementById('browse-loading').style.display = 'none'; hideBanner(); showBrowseError('Connection lost during fetch'); };
 }
 
 function cleanError(msg) {
@@ -2027,9 +2024,12 @@ function showBrowseTable(d) {
   } else if (age > 0) { tsEl.textContent = relativeTime(age); }
   else { tsEl.textContent = 'just now'; }
   const pill = document.querySelector('.entity-pill[data-key="' + d.entity + '"]');
-  if (pill && !pill.querySelector('.badge') && !d.singleton) {
-    const b = document.createElement('span'); b.className = 'badge'; b.textContent = d.count; pill.appendChild(b);
+  if (pill && !d.singleton) {
+    let badge = pill.querySelector('.badge');
+    if (!badge) { badge = document.createElement('span'); badge.className = 'badge'; pill.appendChild(badge); }
+    badge.textContent = d.count; badge.style.opacity = '1';
   }
+  if (d.entity && d.count) updateHealthFromBrowse(d.entity, d.count);
 }
 
 function renderPagedTable(d) {
@@ -2096,6 +2096,58 @@ function updateStatusLine(shown, total, label) {
   const el = document.getElementById('browse-status');
   el.textContent = shown === total ? 'Showing ' + total + ' ' + label.toLowerCase()
     : 'Showing ' + shown + ' of ' + total + ' ' + label.toLowerCase();
+}
+
+/* ── Fetch Banner Control ──────────────────────────────────── */
+function showBanner(text) {
+  S.activeFetches++;
+  const b = document.getElementById('fetch-banner');
+  const t = document.getElementById('fetch-banner-text');
+  b.style.display = 'flex'; t.textContent = text || 'Fetching...';
+}
+function updateBanner(text) { document.getElementById('fetch-banner-text').innerHTML = text; }
+function hideBanner() {
+  S.activeFetches = Math.max(0, S.activeFetches - 1);
+  if (S.activeFetches === 0) document.getElementById('fetch-banner').style.display = 'none';
+}
+
+/* ── Health ↔ Pill Sync ────────────────────────────────────── */
+const HEALTH_TO_ENTITY = {
+  networks: 'remote_networks', connectors: 'connectors', resources: 'resources',
+  users: 'users', groups: 'groups', service_accounts: 'service_accounts',
+  devices: 'devices', serial_numbers: 'serial_numbers', security_policies: 'security_policies'
+};
+const ENTITY_TO_HEALTH = Object.fromEntries(Object.entries(HEALTH_TO_ENTITY).map(([k,v]) => [v,k]));
+
+function updatePillsFromHealth(d) {
+  for (const [hKey, eKey] of Object.entries(HEALTH_TO_ENTITY)) {
+    if (!d[hKey]?.total) continue;
+    const pill = document.querySelector('.entity-pill[data-key="' + eKey + '"]');
+    if (!pill) continue;
+    let badge = pill.querySelector('.badge');
+    if (!badge) {
+      badge = document.createElement('span'); badge.className = 'badge'; pill.appendChild(badge);
+    }
+    badge.textContent = d[hKey].total;
+    if (!S.browseCache[eKey]) badge.style.opacity = '.4';
+  }
+}
+
+function updateHealthFromBrowse(entityKey, count) {
+  const hKey = ENTITY_TO_HEALTH[entityKey];
+  if (!hKey) return;
+  const rows = document.querySelectorAll('.health-row');
+  for (const row of rows) {
+    const label = row.querySelector('.hr-label');
+    if (label && label.textContent.toLowerCase().includes(hKey.replace('_', ' ').split('_')[0])) {
+      const stats = row.querySelector('.hr-stats');
+      if (stats) {
+        const first = stats.querySelector('.hr-dim, .hr-good');
+        if (first) first.textContent = count;
+      }
+      break;
+    }
+  }
 }
 
 /* ── Relationship Views ────────────────────────────────────── */
@@ -2180,18 +2232,24 @@ async function loadHealthDashboard() {
   const cached = cacheGet('_health');
   if (cached) {
     renderHealth(cached);
+    updatePillsFromHealth(cached);
     return;
   } else {
     document.getElementById('health-grid').innerHTML =
       ('<div class="health-card"><div class="skeleton skel-block" style="height:60px"></div></div>').repeat(4);
     document.getElementById('health-panel').style.display = 'block';
   }
+  showBanner('Loading tenant overview...');
+  const hStart = Date.now();
+  const hTimer = setInterval(() => { updateBanner('Loading tenant overview... ' + Math.round((Date.now()-hStart)/1000) + 's'); }, 1000);
   try {
     const r = await fetch('/api/health-dashboard?session=' + encodeURIComponent(S.session));
     const d = await r.json();
     cacheSet('_health', d);
     renderHealth(d);
-  } catch (e) { console.error('Health dashboard:', e); }
+    updatePillsFromHealth(d);
+    clearInterval(hTimer); hideBanner();
+  } catch (e) { console.error('Health dashboard:', e); clearInterval(hTimer); hideBanner(); }
 }
 
 function renderHealth(d) {
