@@ -1336,7 +1336,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 /* ── Health Dashboard ──────────────────────────────────────── */
 .health-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); }
 @media (max-width: 640px) { .health-grid { grid-template-columns: 1fr; } }
-.health-cat { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .1em; color: var(--dim); margin-bottom: var(--sp-1); }
+.health-cat { font-size: var(--fs-sm); text-transform: uppercase; letter-spacing: .1em; color: var(--bright); font-weight: 700; margin-bottom: var(--sp-2); padding-bottom: var(--sp-1); border-bottom: 1px solid var(--border); }
 .health-row { display: flex; justify-content: space-between; padding: 3px 0; font-family: var(--mono); font-size: var(--fs-sm); }
 .health-row .hr-label { color: var(--text); }
 .health-row .hr-stats { display: flex; gap: var(--sp-3); }
@@ -1891,12 +1891,19 @@ async function loadEntity(key) {
     const d = JSON.parse(e.data);
     if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
-      const pill = document.querySelector('.entity-pill[data-key="' + key + '"] .badge');
-      const pillCount = pill ? parseInt(pill.textContent) : 0;
-      const cachedTotal = pillCount || cacheGet(key)?.count || cacheGet('_health')?.[ ENTITY_TO_HEALTH?.[key] ]?.total || 0;
-      const totalStr = cachedTotal ? ' of ~' + cachedTotal : '';
-      const pct = cachedTotal ? ' (' + Math.round(d.items / cachedTotal * 100) + '%)' : '';
-      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + d.items + totalStr + ' items loaded' + pct;
+      let estTotal = 0;
+      const pillBadge = document.querySelector('.entity-pill[data-key="' + key + '"] .badge');
+      if (pillBadge) estTotal = parseInt(pillBadge.textContent) || 0;
+      if (!estTotal) { const c = cacheGet(key); if (c?.count) estTotal = c.count; }
+      if (!estTotal) { const h = cacheGet('_health'); const hk = ENTITY_TO_HEALTH[key]; if (h && hk && h[hk]?.total) estTotal = h[hk].total; }
+      let detail;
+      if (estTotal > 0) {
+        const pct = Math.round(d.items / estTotal * 100);
+        detail = d.items + ' of ~' + estTotal + ' items (' + pct + '%)';
+      } else {
+        detail = d.items + ' items loaded';
+      }
+      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + detail;
       updateBanner(msg);
     } else if (d.type === 'complete') {
       es.close();
@@ -1934,9 +1941,21 @@ function showBrowseError(msg) {
   document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'none';
   document.getElementById('browse-empty').style.display = 'none';
-  document.getElementById('browse-error-msg').textContent = msg;
-  document.getElementById('browse-error').style.display = 'block';
-  toast(msg);
+  document.getElementById('browse-error').style.display = 'none';
+  const banner = document.getElementById('fetch-banner');
+  const bannerText = document.getElementById('fetch-banner-text');
+  banner.style.display = 'flex';
+  banner.style.borderColor = 'var(--err)';
+  banner.style.background = 'var(--err-bg)';
+  bannerText.innerHTML = '<span style="color:var(--err)">' + esc(msg) + '</span> <button class="btn btn-s btn-xs" style="margin-left:8px" onclick="retryBrowse()">Retry</button>';
+}
+
+function retryBrowse() {
+  const banner = document.getElementById('fetch-banner');
+  banner.style.borderColor = ''; banner.style.background = '';
+  banner.style.display = 'none';
+  S.activeFetches = 0;
+  if (S.browseEntity) refreshEntity();
 }
 
 /* ── localStorage Cache ────────────────────────────────────── */
