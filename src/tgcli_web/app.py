@@ -440,6 +440,98 @@ async def health(session: str = Query(...)):
         return JSONResponse({"ok": False}, status_code=401)
 
 
+@app.get("/api/health-dashboard")
+async def health_dashboard(session: str = Query(...)):
+    client = _make_client(session)
+    result: dict[str, Any] = {}
+    try:
+        conn_pages = await asyncio.to_thread(
+            client.paginate, conn_q.LIST_CONNECTORS, lambda c: {"cursor": c}, "connectors")
+        connectors = _nodes(conn_pages)
+        alive = sum(1 for c in connectors if c.get("state") == "ALIVE")
+        result["connectors"] = {"alive": alive, "dead": len(connectors) - alive, "total": len(connectors)}
+    except Exception:
+        result["connectors"] = {"alive": 0, "dead": 0, "total": 0}
+    try:
+        res_pages = await asyncio.to_thread(
+            client.paginate, res_q.LIST_RESOURCES, lambda c: {"cursor": c}, "resources")
+        resources = _nodes(res_pages)
+        net_alive: set[str] = set()
+        for c in connectors if "connectors" in dir() else []:
+            if c.get("state") == "ALIVE":
+                rn = (c.get("remoteNetwork") or {}).get("id")
+                if rn:
+                    net_alive.add(rn)
+        unreachable = sum(1 for r in resources if (r.get("remoteNetwork") or {}).get("id") not in net_alive)
+        active = sum(1 for r in resources if r.get("isActive"))
+        result["resources"] = {"total": len(resources), "active": active, "unreachable": unreachable}
+    except Exception:
+        result["resources"] = {"total": 0, "active": 0, "unreachable": 0}
+    try:
+        usr_pages = await asyncio.to_thread(
+            client.paginate, usr_q.LIST_USERS, lambda c: {"cursor": c}, "users")
+        users = _nodes(usr_pages)
+        active_u = sum(1 for u in users if u.get("state") != "DISABLED")
+        result["users"] = {"active": active_u, "disabled": len(users) - active_u, "total": len(users)}
+    except Exception:
+        result["users"] = {"active": 0, "disabled": 0, "total": 0}
+    try:
+        grp_pages = await asyncio.to_thread(
+            client.paginate, grp_q.LIST_GROUPS, lambda c: {"cursor": c}, "groups")
+        groups = _nodes(grp_pages)
+        by_type: dict[str, int] = {}
+        for g in groups:
+            t = g.get("type", "MANUAL")
+            by_type[t] = by_type.get(t, 0) + 1
+        result["groups"] = {**by_type, "total": len(groups)}
+    except Exception:
+        result["groups"] = {"total": 0}
+    return result
+
+
+@app.get("/api/search")
+async def global_search(q: str = Query(...), session: str = Query(...)):
+    client = _make_client(session)
+    term = q.lower()
+    results: list[dict] = []
+    for entity in EXPORT_REGISTRY:
+        if not entity.paginated:
+            continue
+        try:
+            pages = await asyncio.to_thread(
+                client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
+            nodes = _nodes(pages)
+            flat = [_flatten_node(n) for n in nodes]
+            matches = [r for r in flat if any(term in str(v).lower() for v in r.values() if v is not None)]
+            if matches:
+                cols = _auto_columns(matches, entity.key)
+                results.append({"entity": entity.key, "label": entity.label,
+                                "columns": cols, "matches": matches, "count": len(matches)})
+        except Exception:
+            continue
+    return {"query": q, "results": results, "total": sum(r["count"] for r in results)}
+
+
+_request_config: dict[str, dict[str, int]] = {}
+
+
+@app.get("/api/config")
+async def get_config(session: str = Query("")):
+    defaults = {"max_retries": 3, "throttle_wait": 60, "timeout": 30}
+    return {**defaults, **_request_config.get(session, {})}
+
+
+@app.post("/api/config")
+async def set_config(body: dict):
+    session = body.get("session", "")
+    cfg = {}
+    for key in ("max_retries", "throttle_wait", "timeout"):
+        if key in body and isinstance(body[key], int):
+            cfg[key] = body[key]
+    _request_config[session] = cfg
+    return {"ok": True, **cfg}
+
+
 @app.get("/api/import/stream")
 async def import_stream(file_id: str = Query(...), session: str = Query(...)):
     if file_id not in _uploads:
@@ -1002,6 +1094,56 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .v-state.pending, .v-state.other { color: var(--warn); background: var(--warn-bg); }
 .table-status { font-family: var(--mono); font-size: 11px; color: var(--dim); margin-top: var(--sp-2); padding: 0 2px; }
 
+/* ── Health Dashboard ──────────────────────────────────────── */
+.health-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--sp-3); }
+.health-card { background: var(--elevated); border: 1px solid var(--border); border-radius: var(--r); padding: var(--sp-4); }
+.health-card .hc-label { font-size: 10px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim); margin-bottom: var(--sp-2); }
+.health-card .hc-stats { display: flex; gap: var(--sp-4); font-family: var(--mono); }
+.health-card .hc-stat { text-align: center; }
+.health-card .hc-val { font-size: 20px; font-weight: 700; }
+.health-card .hc-sub { font-size: 10px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; margin-top: 2px; }
+.hc-val.good { color: var(--accent); } .hc-val.bad { color: var(--err); } .hc-val.neutral { color: var(--dim); }
+
+/* ── Detail Panel ─────────────────────────────────────────── */
+.detail-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.3); z-index: 90; opacity: 0; transition: opacity .2s; pointer-events: none; }
+.detail-overlay.open { opacity: 1; pointer-events: auto; }
+.detail-panel { position: fixed; top: 0; right: -420px; width: 400px; max-width: 90vw; height: 100vh; background: var(--surface); border-left: 1px solid var(--border); box-shadow: -4px 0 24px rgba(0,0,0,.3); z-index: 91; transition: right .25s ease; overflow-y: auto; padding: var(--sp-5); }
+.detail-panel.open { right: 0; }
+.detail-panel h3 { font-size: 14px; color: var(--bright); margin-bottom: var(--sp-4); display: flex; justify-content: space-between; align-items: center; }
+.detail-panel .dp-close { background: none; border: none; color: var(--dim); font-size: 18px; cursor: pointer; padding: 4px; }
+.detail-panel .dp-close:hover { color: var(--text); }
+.dp-row { padding: var(--sp-2) 0; border-bottom: 1px solid rgba(128,128,128,.1); }
+.dp-row:last-child { border-bottom: none; }
+.dp-key { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin-bottom: 2px; display: flex; justify-content: space-between; align-items: center; }
+.dp-val { font-family: var(--mono); font-size: 12px; color: var(--bright); word-break: break-all; }
+.dp-copy { background: none; border: 1px solid var(--border); color: var(--dim); font-size: 9px; padding: 1px 5px; border-radius: 3px; cursor: pointer; text-transform: uppercase; letter-spacing: .05em; }
+.dp-copy:hover { color: var(--accent); border-color: var(--accent); }
+.dp-nested { background: var(--elevated); border-radius: 4px; padding: var(--sp-2) var(--sp-3); font-family: var(--mono); font-size: 11px; white-space: pre-wrap; max-height: 200px; overflow-y: auto; }
+
+/* ── Global Search ────────────────────────────────────────── */
+.global-search { position: relative; }
+.global-search-input { background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 6px 12px; border-radius: 4px; font-family: var(--mono); font-size: 12px; width: 200px; transition: border-color .2s, width .2s; }
+.global-search-input:focus { border-color: var(--accent); width: 280px; outline: none; }
+.global-search-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.search-results { position: absolute; top: 100%; left: 0; right: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); margin-top: 4px; max-height: 400px; overflow-y: auto; box-shadow: var(--shadow); z-index: 50; display: none; }
+.search-results.open { display: block; }
+.sr-group { padding: var(--sp-2) var(--sp-3); }
+.sr-group-label { font-size: 10px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim); margin-bottom: var(--sp-1); }
+.sr-item { padding: 5px var(--sp-3); font-family: var(--mono); font-size: 12px; cursor: pointer; border-radius: 3px; transition: background .15s; }
+.sr-item:hover { background: var(--accent-bg); }
+
+/* ── Read-Only + Settings ─────────────────────────────────── */
+.readonly-badge { background: var(--warn-bg); color: var(--warn); font-size: 9px; padding: 2px 6px; border-radius: 3px; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; margin-left: var(--sp-2); }
+.settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); }
+.settings-field label { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; display: block; margin-bottom: var(--sp-1); }
+.settings-field input { width: 100%; background: var(--input); border: 1px solid var(--border); color: var(--text); padding: 6px 10px; border-radius: 4px; font-family: var(--mono); font-size: 13px; }
+
+/* ── Sortable Columns ─────────────────────────────────────── */
+.data-table th.sortable { cursor: pointer; user-select: none; }
+.data-table th.sortable:hover { color: var(--text); }
+.data-table th .sort-arrow { font-size: 10px; margin-left: 4px; opacity: .4; }
+.data-table th.sort-asc .sort-arrow, .data-table th.sort-desc .sort-arrow { opacity: 1; color: var(--accent); }
+
 /* ── Bulk Actions Bar ─────────────────────────────────────── */
 .bulk-bar { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-3); margin-top: var(--sp-4); padding: var(--sp-4) var(--sp-5); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); box-shadow: var(--shadow); flex-wrap: wrap; }
 .bulk-bar .btn { padding: 12px 24px; }
@@ -1094,11 +1236,17 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
   <div class="hdr">
     <div class="logo"><span class="logo-mark">TG</span><span class="logo-text">Console</span></div>
     <div class="hdr-right">
+      <div class="global-search" id="global-search" style="display:none">
+        <input class="global-search-input" id="gs-input" placeholder="Search all..." aria-label="Search all entities" oninput="debounceGlobalSearch(this.value)">
+        <div class="search-results" id="gs-results"></div>
+      </div>
       <div class="hdr-status" id="hdr-status" style="display:none">
         <span class="dot on"></span>
         <span id="tenant-lbl"></span>
+        <span class="readonly-badge" id="ro-badge" style="display:none">Read-only</span>
         <button class="btn-disc" onclick="disconnect()">Switch</button>
       </div>
+      <button class="theme-toggle" onclick="openSettings()" title="Settings" aria-label="Settings" style="display:none" id="settings-btn">&#9881;</button>
       <button class="theme-toggle" onclick="cycleTheme()" title="Toggle theme" aria-label="Toggle theme">&#9681;</button>
     </div>
   </div>
@@ -1118,6 +1266,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 
   <!-- Main content (hidden until connected) -->
   <div id="main-content" style="display:none">
+    <div class="panel" id="health-panel" style="display:none"><div class="health-grid" id="health-grid"></div></div>
     <div class="panel"><div class="entity-picker" id="entity-picker"></div></div>
 
     <div id="browse-content" style="display:none">
@@ -1139,10 +1288,17 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 
     <div class="bulk-bar">
       <button class="btn btn-p" onclick="openExportModal()">Export All to ZIP</button>
-      <button class="btn btn-s" onclick="openImportModal()">Import from ZIP</button>
+      <button class="btn btn-s" id="import-btn" onclick="openImportModal()">Import from ZIP</button>
     </div>
   </div>
 </main>
+
+<!-- Detail panel (slide-out) -->
+<div class="detail-overlay" id="detail-overlay" onclick="closeDetail()"></div>
+<div class="detail-panel" id="detail-panel">
+  <h3><span id="detail-title">Detail</span><button class="dp-close" onclick="closeDetail()">&times;</button></h3>
+  <div id="detail-body"></div>
+</div>
 
 <!-- Toast container -->
 <div class="toast-container" id="toast-container"></div>
@@ -1161,15 +1317,17 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 const S = {
   session: null, tenant: null, connected: false,
   caps: null, expId: null, impFid: null, impManifest: null, impDiff: null,
-  browseEntity: null, browseData: null, browseCache: {},
-  heartbeatId: null
+  browseEntity: null, browseData: null, browseCache: {}, browseRaw: {},
+  heartbeatId: null, sortCol: null, sortAsc: true, readOnly: false,
+  auditLog: []
 };
 
 /* ── Init ──────────────────────────────────────────────────── */
 document.addEventListener('DOMContentLoaded', () => {
   loadCaps(); loadSessions(); initTheme();
+  S.readOnly = localStorage.getItem('tg-readonly') === 'true';
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') closeModal();
+    if (e.key === 'Escape') { closeDetail(); closeModal(); }
     if (e.key === '/' && !e.ctrlKey && !e.metaKey && document.activeElement.tagName !== 'INPUT') {
       e.preventDefault(); const si = document.getElementById('search-input'); if (si) si.focus();
     }
@@ -1290,12 +1448,17 @@ function setConnected(c) {
   document.getElementById('tenant-lbl').textContent = c ? S.tenant : '';
   document.getElementById('conn-panel').style.display = c ? 'none' : 'block';
   document.getElementById('main-content').style.display = c ? 'block' : 'none';
+  document.getElementById('global-search').style.display = c ? 'block' : 'none';
+  document.getElementById('settings-btn').style.display = c ? 'flex' : 'none';
+  applyReadOnly();
   if (c) {
     renderPicker();
     if (S.caps && S.caps.browsable && S.caps.browsable.length) loadEntity(S.caps.browsable[0].key);
     S.heartbeatId = setInterval(heartbeat, 60000);
+    loadHealthDashboard();
   } else {
     if (S.heartbeatId) clearInterval(S.heartbeatId);
+    document.getElementById('health-panel').style.display = 'none';
   }
 }
 
@@ -1353,7 +1516,7 @@ async function loadEntity(key) {
     const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Failed to load'); return; }
-    S.browseData = d; S.browseCache[key] = d; showBrowseTable(d);
+    S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows; showBrowseTable(d);
   } catch (e) { toast(e.message); }
   finally { document.getElementById('browse-loading').style.display = 'none'; }
 }
@@ -1386,13 +1549,16 @@ function showBrowseTable(d) {
     tbl.innerHTML = h;
     updateStatusLine(1, 1, d.label);
   } else {
+    S.sortCol = null; S.sortAsc = true;
     let h = '<thead><tr>';
-    d.columns.forEach(c => { h += '<th>' + esc(c.label) + '</th>'; });
+    d.columns.forEach(c => { h += '<th class="sortable" data-col="' + c.key + '">' + esc(c.label) + '<span class="sort-arrow">&#9650;</span></th>'; });
     h += '</tr></thead><tbody>';
-    d.rows.forEach(row => {
-      h += '<tr>'; d.columns.forEach(c => { h += '<td>' + renderCell(row[c.key]) + '</td>'; }); h += '</tr>';
+    d.rows.forEach((row, idx) => {
+      h += '<tr data-idx="' + idx + '" style="cursor:pointer">'; d.columns.forEach(c => { h += '<td>' + renderCell(row[c.key]) + '</td>'; }); h += '</tr>';
     });
     h += '</tbody>'; tbl.innerHTML = h;
+    tbl.querySelectorAll('th.sortable').forEach(th => th.addEventListener('click', () => sortTable(th.dataset.col)));
+    tbl.querySelectorAll('tbody tr').forEach(tr => tr.addEventListener('click', () => openDetail(parseInt(tr.dataset.idx))));
     updateStatusLine(d.count, d.count, d.label);
   }
 
@@ -1432,6 +1598,181 @@ function updateStatusLine(shown, total, label) {
     : 'Showing ' + shown + ' of ' + total + ' ' + label.toLowerCase();
 }
 
+/* ── Health Dashboard ──────────────────────────────────────── */
+async function loadHealthDashboard() {
+  try {
+    const r = await fetch('/api/health-dashboard?session=' + encodeURIComponent(S.session));
+    const d = await r.json();
+    const g = document.getElementById('health-grid');
+    g.innerHTML =
+      '<div class="health-card"><div class="hc-label">Connectors</div><div class="hc-stats">'
+      + '<div class="hc-stat"><div class="hc-val good">' + (d.connectors?.alive||0) + '</div><div class="hc-sub">alive</div></div>'
+      + '<div class="hc-stat"><div class="hc-val ' + (d.connectors?.dead?'bad':'neutral') + '">' + (d.connectors?.dead||0) + '</div><div class="hc-sub">dead</div></div>'
+      + '</div></div>'
+      + '<div class="health-card"><div class="hc-label">Resources</div><div class="hc-stats">'
+      + '<div class="hc-stat"><div class="hc-val good">' + (d.resources?.active||0) + '</div><div class="hc-sub">active</div></div>'
+      + '<div class="hc-stat"><div class="hc-val ' + (d.resources?.unreachable?'bad':'neutral') + '">' + (d.resources?.unreachable||0) + '</div><div class="hc-sub">unreachable</div></div>'
+      + '</div></div>'
+      + '<div class="health-card"><div class="hc-label">Users</div><div class="hc-stats">'
+      + '<div class="hc-stat"><div class="hc-val good">' + (d.users?.active||0) + '</div><div class="hc-sub">active</div></div>'
+      + '<div class="hc-stat"><div class="hc-val neutral">' + (d.users?.disabled||0) + '</div><div class="hc-sub">disabled</div></div>'
+      + '</div></div>'
+      + '<div class="health-card"><div class="hc-label">Groups</div><div class="hc-stats">'
+      + '<div class="hc-stat"><div class="hc-val good">' + (d.groups?.MANUAL||0) + '</div><div class="hc-sub">manual</div></div>'
+      + '<div class="hc-stat"><div class="hc-val neutral">' + (d.groups?.SYNCED||0) + '</div><div class="hc-sub">synced</div></div>'
+      + '</div></div>';
+    document.getElementById('health-panel').style.display = 'block';
+  } catch (e) { console.error('Health dashboard:', e); }
+}
+
+/* ── Detail Panel ─────────────────────────────────────────── */
+function openDetail(idx) {
+  if (!S.browseData || !S.browseData.rows[idx]) return;
+  const row = S.browseData.rows[idx];
+  const name = row[S.browseData.columns[0]?.key] || 'Detail';
+  document.getElementById('detail-title').textContent = esc(String(name));
+  let h = '';
+  for (const [k, v] of Object.entries(row)) {
+    h += '<div class="dp-row"><div class="dp-key"><span>' + esc(k) + '</span>'
+      + '<button class="dp-copy" onclick="copyVal(this)" data-val="' + esc(String(v ?? '')) + '">copy</button></div>';
+    if (v && typeof v === 'object') {
+      h += '<div class="dp-nested">' + esc(JSON.stringify(v, null, 2)) + '</div>';
+    } else {
+      h += '<div class="dp-val">' + renderCell(v) + '</div>';
+    }
+    h += '</div>';
+  }
+  document.getElementById('detail-body').innerHTML = h;
+  document.getElementById('detail-overlay').classList.add('open');
+  document.getElementById('detail-panel').classList.add('open');
+}
+function closeDetail() {
+  document.getElementById('detail-overlay').classList.remove('open');
+  document.getElementById('detail-panel').classList.remove('open');
+}
+function copyVal(btn) {
+  navigator.clipboard.writeText(btn.dataset.val).then(() => toast('Copied', 'success'));
+}
+
+/* ── Column Sorting ───────────────────────────────────────── */
+function sortTable(col) {
+  if (!S.browseData) return;
+  if (S.sortCol === col) S.sortAsc = !S.sortAsc;
+  else { S.sortCol = col; S.sortAsc = true; }
+  S.browseData.rows.sort((a, b) => {
+    let va = a[col], vb = b[col];
+    if (va === null || va === undefined) va = '';
+    if (vb === null || vb === undefined) vb = '';
+    if (typeof va === 'number' && typeof vb === 'number') return S.sortAsc ? va - vb : vb - va;
+    return S.sortAsc ? String(va).localeCompare(String(vb)) : String(vb).localeCompare(String(va));
+  });
+  showBrowseTable(S.browseData);
+  document.querySelectorAll('.data-table th').forEach(th => {
+    th.classList.remove('sort-asc', 'sort-desc');
+    if (th.dataset.col === col) th.classList.add(S.sortAsc ? 'sort-asc' : 'sort-desc');
+  });
+}
+
+/* ── Global Search ────────────────────────────────────────── */
+let gsTimeout = null;
+function debounceGlobalSearch(val) {
+  clearTimeout(gsTimeout);
+  if (!val.trim()) { document.getElementById('gs-results').classList.remove('open'); return; }
+  gsTimeout = setTimeout(() => runGlobalSearch(val.trim()), 300);
+}
+async function runGlobalSearch(term) {
+  const results = document.getElementById('gs-results');
+  const cached = [];
+  for (const [key, data] of Object.entries(S.browseCache)) {
+    const matches = data.rows.filter(r => Object.values(r).some(v => v !== null && String(v).toLowerCase().includes(term.toLowerCase())));
+    if (matches.length) cached.push({ entity: key, label: data.label, matches, count: matches.length });
+  }
+  if (cached.length) { renderSearchResults(cached, term); return; }
+  try {
+    const r = await fetch('/api/search?q=' + encodeURIComponent(term) + '&session=' + encodeURIComponent(S.session));
+    const d = await r.json();
+    if (d.results) renderSearchResults(d.results, term);
+  } catch (e) { console.error(e); }
+}
+function renderSearchResults(groups, term) {
+  const el = document.getElementById('gs-results');
+  if (!groups.length) { el.classList.remove('open'); return; }
+  let h = '';
+  groups.forEach(g => {
+    h += '<div class="sr-group"><div class="sr-group-label">' + esc(g.label) + ' (' + g.count + ')</div>';
+    g.matches.slice(0, 5).forEach(m => {
+      const first = Object.values(m).find(v => v !== null && String(v).toLowerCase().includes(term.toLowerCase()));
+      h += '<div class="sr-item" onclick="goToSearchResult(\\'' + g.entity + '\\',\\'' + esc(term) + '\\')">' + esc(String(first ?? '')) + '</div>';
+    });
+    if (g.count > 5) h += '<div class="sr-item" style="color:var(--dim)">+' + (g.count - 5) + ' more</div>';
+    h += '</div>';
+  });
+  el.innerHTML = h; el.classList.add('open');
+}
+function goToSearchResult(entity, term) {
+  document.getElementById('gs-results').classList.remove('open');
+  document.getElementById('gs-input').value = '';
+  loadEntity(entity).then(() => {
+    document.getElementById('search-input').value = term;
+    filterTable(term);
+  });
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('.global-search')) document.getElementById('gs-results')?.classList.remove('open');
+});
+
+/* ── Read-Only Mode ───────────────────────────────────────── */
+function applyReadOnly() {
+  const btn = document.getElementById('import-btn');
+  const badge = document.getElementById('ro-badge');
+  if (btn) { btn.disabled = S.readOnly; btn.title = S.readOnly ? 'Read-only mode active' : ''; }
+  if (badge) badge.style.display = S.readOnly ? 'inline-block' : 'none';
+}
+function toggleReadOnly() {
+  S.readOnly = !S.readOnly;
+  localStorage.setItem('tg-readonly', S.readOnly);
+  applyReadOnly();
+}
+
+/* ── Settings Modal ───────────────────────────────────────── */
+function openSettings() {
+  fetch('/api/config?session=' + encodeURIComponent(S.session || '')).then(r => r.json()).then(cfg => {
+    openModal('Settings', '<div class="settings-grid">'
+      + '<div class="settings-field"><label>Max retries</label><input type="number" id="cfg-retries" value="' + (cfg.max_retries||3) + '" min="0" max="10"></div>'
+      + '<div class="settings-field"><label>Throttle wait (s)</label><input type="number" id="cfg-throttle" value="' + (cfg.throttle_wait||60) + '" min="1" max="300"></div>'
+      + '<div class="settings-field"><label>Timeout (s)</label><input type="number" id="cfg-timeout" value="' + (cfg.timeout||30) + '" min="5" max="120"></div>'
+      + '<div class="settings-field"><label>Read-only mode</label><div style="padding-top:6px"><label style="cursor:pointer;font-size:13px;color:var(--text)">'
+      + '<input type="checkbox" id="cfg-readonly" ' + (S.readOnly?'checked':'') + ' style="accent-color:var(--accent)"> Disable write operations</label></div></div>'
+      + '</div>', [
+      { label: 'Cancel', cls: 'btn-s', action: closeModal },
+      { label: 'Save', cls: 'btn-p', action: saveSettings }
+    ]);
+  });
+}
+function saveSettings() {
+  const cfg = {
+    session: S.session || '',
+    max_retries: parseInt(document.getElementById('cfg-retries').value) || 3,
+    throttle_wait: parseInt(document.getElementById('cfg-throttle').value) || 60,
+    timeout: parseInt(document.getElementById('cfg-timeout').value) || 30
+  };
+  fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
+  S.readOnly = document.getElementById('cfg-readonly').checked;
+  localStorage.setItem('tg-readonly', S.readOnly);
+  applyReadOnly();
+  closeModal();
+  toast('Settings saved', 'success');
+}
+
+/* ── Audit Log ────────────────────────────────────────────── */
+function logAuditEvent(ev) { S.auditLog.push({ ...ev, timestamp: new Date().toISOString() }); }
+function downloadAuditLog() {
+  const report = { operation: S.auditLog[0]?.type || 'unknown', session: S.session, tenant: S.tenant, events: S.auditLog };
+  const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = S.tenant + '_audit_' + new Date().toISOString().split('T')[0] + '.json'; a.click();
+}
+
 /* ── Per-entity export ─────────────────────────────────────── */
 function dlCSV() {
   if (!S.browseData) return; const d = S.browseData;
@@ -1467,12 +1808,14 @@ function openExportModal() {
 
 function doExport() {
   document.getElementById('modal-acts').innerHTML = '';
+  S.auditLog = [{ type: 'export', tenant: S.tenant }];
   const es = new EventSource('/api/export/stream?session=' + encodeURIComponent(S.session));
   es.onmessage = e => {
     const d = JSON.parse(e.data);
     if (d.type === 'progress') {
       const row = document.querySelector('[data-e="' + d.entity + '"]'); if (!row) return;
       const ic = row.querySelector('.eicon'), ct = row.querySelector('.ecount');
+      logAuditEvent(d);
       if (d.status === 'exporting') { ic.className = 'eicon a'; ic.innerHTML = '&#9673;'; ct.textContent = '...'; }
       else if (d.status === 'done') { ic.className = 'eicon d'; ic.innerHTML = '&#10003;'; ct.textContent = d.count; ct.className = 'ecount d'; }
       else if (d.status === 'error') { ic.className = 'eicon e'; ic.innerHTML = '&#10007;'; ct.textContent = 'error'; ct.className = 'ecount e'; }
@@ -1483,10 +1826,12 @@ function doExport() {
       document.getElementById('exp-done').innerHTML =
         '<div class="done-stats"><div class="stat-box"><div class="stat-val">' + d.total_entities + '</div><div class="stat-lbl">Entities</div></div>'
         + '<div class="stat-box"><div class="stat-val">' + kb + ' KB</div><div class="stat-lbl">Archive</div></div></div>';
-      document.getElementById('modal-acts').innerHTML = '';
+      const acts = document.getElementById('modal-acts'); acts.innerHTML = '';
       const btn = document.createElement('button'); btn.className = 'btn btn-p'; btn.textContent = 'Download ZIP';
       btn.onclick = () => { window.location.href = '/api/export/download/' + S.expId; closeModal(); };
-      document.getElementById('modal-acts').appendChild(btn);
+      acts.appendChild(btn);
+      const logBtn = document.createElement('button'); logBtn.className = 'btn btn-s'; logBtn.textContent = 'Audit Log';
+      logBtn.onclick = downloadAuditLog; acts.appendChild(logBtn);
     }
   };
   es.onerror = () => { es.close(); toast('Export connection lost'); closeModal(); };
@@ -1565,6 +1910,7 @@ function showDiffReview(dd) {
 }
 
 async function applyImport() {
+  S.auditLog = [{ type: 'import', source: S.impManifest?.tenant, target: S.tenant }];
   const actions = {};
   document.querySelectorAll('.diff-action select').forEach(sel => {
     const key = sel.dataset.key, sid = sel.dataset.sid;
@@ -1582,6 +1928,7 @@ async function applyImport() {
   const es = new EventSource('/api/import/stream?file_id=' + S.impFid + '&session=' + encodeURIComponent(S.session));
   es.onmessage = e => {
     const d = JSON.parse(e.data);
+    logAuditEvent(d);
     if (d.type === 'phase') {
       if (d.status === 'started') {
         curPhase = d.phase;
@@ -1629,10 +1976,12 @@ function showImpDone(d) {
     + '<li>Verify <strong>Security Policy</strong> assignments</li>'
     + '<li>Network <strong>locations</strong> default to Other</li></ul></div>';
   step.innerHTML = h;
-  document.getElementById('modal-acts').innerHTML = '';
+  const acts = document.getElementById('modal-acts'); acts.innerHTML = '';
+  const logBtn = document.createElement('button'); logBtn.className = 'btn btn-s'; logBtn.textContent = 'Audit Log';
+  logBtn.onclick = downloadAuditLog; acts.appendChild(logBtn);
   const btn = document.createElement('button'); btn.className = 'btn btn-s'; btn.textContent = 'Close';
   btn.onclick = () => { closeModal(); S.browseCache = {}; if (S.browseEntity) loadEntity(S.browseEntity); };
-  document.getElementById('modal-acts').appendChild(btn);
+  acts.appendChild(btn);
 }
 </script>
 """
