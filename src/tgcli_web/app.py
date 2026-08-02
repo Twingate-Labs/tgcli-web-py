@@ -335,7 +335,17 @@ async def browse_entity(entity_key: str, session: str = Query(...)):
     client = _make_client(session)
     try:
         if entity.singleton:
-            result = await asyncio.to_thread(client.execute, entity.query, None)
+            variables = None
+            if entity.key == "dns_security":
+                try:
+                    from tgcli.queries import dnssec as dns_q_mod
+                    list_result = await asyncio.to_thread(client.execute, dns_q_mod.LIST_DNS_PROFILES, None)
+                    profiles = list_result.get("data", {}).get("dnsFilteringProfiles", [])
+                    if profiles:
+                        variables = {"id": profiles[0]["id"]}
+                except Exception:
+                    pass
+            result = await asyncio.to_thread(client.execute, entity.query, variables)
             node = result.get("data", {}).get(entity.data_key, {})
             raw = [node] if node else []
         else:
