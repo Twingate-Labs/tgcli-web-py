@@ -27,10 +27,13 @@ from tgcli import VERSION
 from tgcli.client.client import TwingateClient
 from tgcli.client.exceptions import TwingateAPIError, TwingateAuthError, TwingateThrottleError
 from tgcli.client.session import SessionManager
+from tgcli.queries import access_requests as ar_q
 from tgcli.queries import accounts as acc_q
+from tgcli.queries import cas as cas_q
 from tgcli.queries import connectors as conn_q
 from tgcli.queries import devices as dev_q
 from tgcli.queries import dnssec as dns_q
+from tgcli.queries import gateways as gw_q
 from tgcli.queries import groups as grp_q
 from tgcli.queries import mappings as map_q
 from tgcli.queries import networks as net_q
@@ -73,11 +76,10 @@ _ENTITY_OVERRIDES: dict[str, dict] = {
     "serial_numbers":    {"label": "Serial Numbers",           "reason": "Managed via device trust"},
     "cas":               {"label": "Certificate Authorities"},
     "access_requests":   {"label": "Access Requests"},
-    "dlp_policies":      {"label": "DLP Policies",             "reason": "Read-only API"},
 }
 
 # Modules that are sub-entities or helpers — skip during auto-discovery
-_SKIP_MODULES = {"keys", "mappings", "dnssec"}
+_SKIP_MODULES = {"keys", "mappings", "dnssec", "dlp"}
 
 # Sub-entity LIST constants to skip (they query nested edges, not top-level)
 _SKIP_CONSTANTS = {"LIST_GROUP_USERS", "LIST_GROUP_RESOURCES", "LIST_USER_RN_MAPPINGS"}
@@ -179,15 +181,19 @@ logger.info("Auto-discovered %d entities from tgcli.queries: %s",
             len(EXPORT_REGISTRY), [e.key for e in EXPORT_REGISTRY])
 
 BROWSE_HINTS: dict[str, list[str]] = {
-    "resources": ["name", "isActive", "address.value", "remoteNetwork.name", "alias", "routingMode"],
-    "connectors": ["name", "state", "hostname", "publicIP", "remoteNetwork.name"],
-    "groups": ["name", "type", "isActive", "users", "resources"],
-    "users": ["email", "firstName", "lastName", "role", "state"],
-    "devices": ["name", "osName", "user.email", "activeState", "isTrusted", "serialNumber"],
-    "remote_networks": ["name", "isActive", "connectors", "resources"],
-    "service_accounts": ["name", "keys", "resources"],
-    "security_policies": ["name", "policyType"],
-    "serial_numbers": ["serialNumber", "matchedDevices"],
+    "resources": ["id", "name", "isActive", "address.value", "remoteNetwork.name", "alias", "routingMode"],
+    "connectors": ["id", "name", "state", "hostname", "publicIP", "remoteNetwork.name"],
+    "groups": ["id", "name", "type", "isActive", "users", "resources"],
+    "users": ["id", "email", "firstName", "lastName", "role", "state"],
+    "devices": ["id", "name", "osName", "user.email", "activeState", "isTrusted", "serialNumber"],
+    "remote_networks": ["id", "name", "isActive", "connectors", "resources"],
+    "service_accounts": ["id", "name", "keys", "resources"],
+    "security_policies": ["id", "name", "policyType"],
+    "serial_numbers": ["id", "serialNumber", "matchedDevices"],
+    "cas": ["id", "name", "fingerprint"],
+    "gateways": ["id", "address", "remoteNetwork.name"],
+    "webhooks": ["id", "name", "url"],
+    "access_requests": ["id", "status", "user.email", "resource.name"],
 }
 
 
@@ -235,7 +241,7 @@ def _sse(data: dict) -> str:
     return f"data: {json.dumps(data)}\n\n"
 
 
-_SKIP_KEYS = {"id", "createdAt", "updatedAt", "__typename"}
+_SKIP_KEYS = {"createdAt", "updatedAt", "__typename"}
 
 
 def _flatten_node(node: dict) -> dict:
@@ -679,7 +685,7 @@ async def health_dashboard(session: str = Query(...)):
         return _nodes(pages)
 
     try:
-        nets, conns, resources, users, groups, accts, devices, serials, policies = await asyncio.gather(
+        nets, conns, resources, users, groups, accts, devices, serials, policies, cas, gateways, access_reqs = await asyncio.gather(
             fetch_paginated(net_q.LIST_NETWORKS, "remoteNetworks"),
             fetch_paginated(conn_q.LIST_CONNECTORS, "connectors"),
             fetch_paginated(res_q.LIST_RESOURCES, "resources"),
@@ -689,6 +695,9 @@ async def health_dashboard(session: str = Query(...)):
             fetch_paginated(dev_q.LIST_DEVICES, "devices"),
             fetch_paginated(dev_q.LIST_SERIAL_NUMBERS, "serialNumbers"),
             fetch_paginated(pol_q.LIST_POLICIES, "securityPolicies"),
+            fetch_paginated(cas_q.LIST_CAS, "certificateAuthorities"),
+            fetch_paginated(gw_q.LIST_GATEWAYS, "gateways"),
+            fetch_paginated(ar_q.LIST_ACCESS_REQUESTS, "accessRequests"),
         )
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
@@ -752,6 +761,23 @@ async def health_dashboard(session: str = Query(...)):
     r["serial_numbers"] = {"total": len(serials), "matched": matched, "unmatched": len(serials) - matched}
 
     r["security_policies"] = {"total": len(policies)}
+
+    # PAM: Certificate Authorities
+    ssh_cas = sum(1 for c in cas if c.get("fingerprint") is not None)
+    x509_cas = len(cas) - ssh_cas
+    r["certificate_authorities"] = {"total": len(cas), "ssh": ssh_cas, "x509": x509_cas}
+
+    # PAM: Gateways
+    gw_with_ssh = sum(1 for g in gateways if g.get("sshCA"))
+    gw_with_x509 = sum(1 for g in gateways if g.get("x509CA"))
+    r["gateways"] = {"total": len(gateways), "ssh_enabled": gw_with_ssh, "tls_enabled": gw_with_x509}
+
+    # Access Requests
+    by_status: dict[str, int] = {}
+    for ar in access_reqs:
+        st = ar.get("status", "UNKNOWN")
+        by_status[st] = by_status.get(st, 0) + 1
+    r["access_requests"] = {"total": len(access_reqs), **by_status}
 
     return r
 
@@ -2614,6 +2640,13 @@ function renderHealthEmpty() {
     + '</div>'
     + '<div class="health-card"><div class="health-cat">Policies</div>'
     + '<div class="health-row"><span class="hr-label">Security Policies</span><span class="hr-stats">' + v('security_policies', []) + '</span></div>'
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">PAM</div>'
+    + '<div class="health-row"><span class="hr-label">Certificate Authorities</span><span class="hr-stats">' + v('certificate_authorities', ['ssh', 'x509']) + '</span></div>'
+    + '<div class="health-row"><span class="hr-label">Gateways</span><span class="hr-stats">' + v('gateways', ['ssh_enabled', 'tls_enabled']) + '</span></div>'
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Access</div>'
+    + '<div class="health-row"><span class="hr-label">Access Requests</span><span class="hr-stats">' + v('access_requests', ['PENDING', 'APPROVED', 'DENIED']) + '</span></div>'
     + '<div style="margin-top:var(--sp-3)"><button class="btn btn-p btn-xs" onclick="loadHealthDashboard()">Fetch Full Details</button></div></div>';
   document.getElementById('health-panel').style.display = 'block';
 }
@@ -2622,7 +2655,8 @@ function buildHealthFromBrowseCache() {
   const d = {};
   const map = { remote_networks: 'networks', connectors: 'connectors', resources: 'resources',
     users: 'users', groups: 'groups', service_accounts: 'service_accounts',
-    devices: 'devices', serial_numbers: 'serial_numbers', security_policies: 'security_policies' };
+    devices: 'devices', serial_numbers: 'serial_numbers', security_policies: 'security_policies',
+    cas: 'certificate_authorities', gateways: 'gateways', access_requests: 'access_requests' };
   let found = 0;
   for (const [eKey, hKey] of Object.entries(map)) {
     const c = S.browseCache[eKey] || cacheGet(eKey);
@@ -2698,6 +2732,16 @@ function renderHealth(d) {
     + '</div>'
     + '<div class="health-card"><div class="health-cat">Policies</div>'
     + row('Security Policies', s(d.security_policies?.total||0, 'dim') + ' total')
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">PAM</div>'
+    + row('Cert Authorities', s(d.certificate_authorities?.total||0, 'dim') + ' total, ' + s(d.certificate_authorities?.ssh||0, 'good') + ' SSH, ' + s(d.certificate_authorities?.x509||0, 'good') + ' X509')
+    + row('Gateways', s(d.gateways?.total||0, 'dim') + ' total, ' + s(d.gateways?.ssh_enabled||0, 'good') + ' SSH, ' + s(d.gateways?.tls_enabled||0, 'good') + ' TLS')
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Access</div>'
+    + row('Access Requests', s(d.access_requests?.total||0, 'dim') + ' total'
+      + (d.access_requests?.PENDING ? ', ' + s(d.access_requests.PENDING, 'bad') + ' pending' : '')
+      + (d.access_requests?.APPROVED ? ', ' + s(d.access_requests.APPROVED, 'good') + ' approved' : '')
+      + (d.access_requests?.DENIED ? ', ' + s(d.access_requests.DENIED, 'dim') + ' denied' : ''))
     + '</div>';
   document.getElementById('health-panel').style.display = 'block';
 }
