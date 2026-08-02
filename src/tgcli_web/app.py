@@ -2473,9 +2473,11 @@ function hideBanner() {
 
 /* ── Health ↔ Pill Sync ────────────────────────────────────── */
 const HEALTH_TO_ENTITY = {
-  networks: 'remote_networks', connectors: 'connectors', resources: 'resources',
-  users: 'users', groups: 'groups', service_accounts: 'service_accounts',
-  devices: 'devices', serial_numbers: 'serial_numbers', security_policies: 'security_policies'
+  networks: 'networks', connectors: 'connectors', resources: 'resources',
+  users: 'users', groups: 'groups', service_accounts: 'accounts',
+  devices: 'devices', serial_numbers: 'serial_numbers', security_policies: 'policies',
+  certificate_authorities: 'cas', gateways: 'gateways', access_requests: 'access_requests',
+  webhooks: 'webhooks'
 };
 const ENTITY_TO_HEALTH = Object.fromEntries(Object.entries(HEALTH_TO_ENTITY).map(([k,v]) => [v,k]));
 
@@ -2653,10 +2655,7 @@ function renderHealthEmpty() {
 
 function buildHealthFromBrowseCache() {
   const d = {};
-  const map = { remote_networks: 'networks', connectors: 'connectors', resources: 'resources',
-    users: 'users', groups: 'groups', service_accounts: 'service_accounts',
-    devices: 'devices', serial_numbers: 'serial_numbers', security_policies: 'security_policies',
-    cas: 'certificate_authorities', gateways: 'gateways', access_requests: 'access_requests' };
+  const map = Object.fromEntries(Object.entries(HEALTH_TO_ENTITY).map(([h,e]) => [e,h]));
   let found = 0;
   for (const [eKey, hKey] of Object.entries(map)) {
     const c = S.browseCache[eKey] || cacheGet(eKey);
@@ -2669,6 +2668,14 @@ function buildHealthFromBrowseCache() {
         stats.synced = 0; stats.manual = c.count;
       } else if (eKey === 'connectors') {
         stats.online = c.rows.filter(r => r.state === 'ALIVE').length;
+      } else if (eKey === 'cas') {
+        stats.ssh = c.rows.filter(r => r.fingerprint !== undefined && r.fingerprint !== null).length;
+        stats.x509 = c.count - stats.ssh;
+      } else if (eKey === 'gateways') {
+        stats.ssh_enabled = c.rows.filter(r => r['sshCA.name']).length;
+        stats.tls_enabled = c.rows.filter(r => r['x509CA.name']).length;
+      } else if (eKey === 'access_requests') {
+        c.rows.forEach(r => { const st = r.status || 'UNKNOWN'; stats[st] = (stats[st]||0) + 1; });
       }
       d[hKey] = stats; found++;
     } else if (c?.count !== undefined) {
@@ -2680,7 +2687,9 @@ function buildHealthFromBrowseCache() {
 
 async function loadHealthDashboard() {
   const built = buildHealthFromBrowseCache();
-  if (built && Object.values(built).every(v => v.total > 0)) {
+  const totalEntities = Object.keys(HEALTH_TO_ENTITY).length;
+  const cachedEntities = built ? Object.values(built).filter(v => v.total !== undefined).length : 0;
+  if (built && cachedEntities >= totalEntities) {
     renderHealth(built); updatePillsFromHealth(built);
     cacheSet('_health', built);
     toast('Overview built from cached data', 'success');
