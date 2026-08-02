@@ -487,6 +487,21 @@ async def _browse_stream(
                 await asyncio.sleep(exc.retry_after)
         return None
 
+    seen_ids: set[str] = set()
+
+    def _collect_nodes(result: dict) -> list[dict]:
+        """Extract nodes from a page result, deduplicating by ID."""
+        nodes = []
+        for edge in result["data"][entity.data_key].get("edges", []):
+            node = edge["node"]
+            nid = node.get("id")
+            if nid and nid in seen_ids:
+                continue
+            if nid:
+                seen_ids.add(nid)
+            nodes.append(node)
+        return nodes
+
     yield _sse({"type": "start", "entity": entity.key, "label": entity.label, "total": known_total or None})
 
     try:
@@ -498,9 +513,8 @@ async def _browse_stream(
             return
 
         page_data = result["data"][entity.data_key]
-        nodes = [e["node"] for e in page_data.get("edges", [])]
-        all_nodes.extend(nodes)
-        total_count = page_data.get("totalCount") or known_total or len(nodes)
+        all_nodes.extend(_collect_nodes(result))
+        total_count = page_data.get("totalCount") or known_total or len(all_nodes)
 
         yield _sse({"type": "progress", "page": 1, "items": len(all_nodes),
                     "total": total_count, "has_more": total_count > len(all_nodes),
@@ -524,15 +538,27 @@ async def _browse_stream(
                 remaining_cursors = remaining_cursors[batch_size:]
 
                 t0 = _time.time()
-                results = await asyncio.gather(*[_fetch_page(off) for off in batch])
+                results = await asyncio.gather(
+                    *[_fetch_page(cur) for cur in batch], return_exceptions=True)
 
-                throttled = False
-                for r in results:
-                    if r is None:
-                        throttled = True
+                failed_cursors: list[str] = []
+                for cur, r in zip(batch, results):
+                    if isinstance(r, Exception) or r is None:
+                        failed_cursors.append(cur)
                         continue
-                    pd = r["data"][entity.data_key]
-                    all_nodes.extend(e["node"] for e in pd.get("edges", []))
+                    all_nodes.extend(_collect_nodes(r))
+
+                # Retry failed cursors individually
+                if failed_cursors:
+                    yield _sse({"type": "throttled", "retry_after": 30,
+                                "failed": len(failed_cursors),
+                                "items": len(all_nodes), "remaining": len(remaining_cursors)})
+                    await asyncio.sleep(30)
+                    for cur in failed_cursors:
+                        retry_result = await _fetch_page(cur)
+                        if retry_result:
+                            all_nodes.extend(_collect_nodes(retry_result))
+                        budget -= 1
 
                 batch_num += 1
                 yield _sse({"type": "progress", "page": batch_num,
@@ -540,10 +566,6 @@ async def _browse_stream(
                             "has_more": len(remaining_cursors) > 0,
                             "cursor": batch[-1], "batch_size": len(batch),
                             "elapsed": round(_time.time() - t0, 2)})
-
-                if throttled:
-                    yield _sse({"type": "throttled", "retry_after": 30,
-                                "items": len(all_nodes), "remaining": len(remaining_cursors)})
 
                 budget -= batch_size
                 if budget <= 0 and remaining_cursors:
