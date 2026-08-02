@@ -394,13 +394,7 @@ async def _browse_stream(
     last_request_time = 0.0
 
     total_count = known_total or None
-    if not total_count and not resume_cursor:
-        try:
-            count_q = f'{{ {entity.data_key}(first: 1) {{ totalCount }} }}'
-            count_result = await asyncio.to_thread(client.execute, count_q, None)
-            total_count = count_result.get("data", {}).get(entity.data_key, {}).get("totalCount")
-        except Exception:
-            pass
+    use_separate_count = not resume_cursor
 
     yield _sse({"type": "start", "entity": entity.key, "label": entity.label, "total": total_count})
     try:
@@ -445,6 +439,20 @@ async def _browse_stream(
             has_next = page_info.get("hasNextPage", False)
             if has_next:
                 cursor = page_info["endCursor"]
+
+            # Try to get totalCount from response (if upstream CLI adds it)
+            if not total_count and "totalCount" in page_data:
+                total_count = page_data["totalCount"]
+            # Fallback: separate count query on first page only
+            if not total_count and use_separate_count and page_num == 1:
+                use_separate_count = False
+                try:
+                    count_q = f'{{ {entity.data_key}(first: 1) {{ totalCount }} }}'
+                    count_result = await asyncio.to_thread(client.execute, count_q, None)
+                    total_count = count_result.get("data", {}).get(entity.data_key, {}).get("totalCount")
+                except Exception:
+                    pass
+
             yield _sse({"type": "progress", "page": page_num,
                         "items": len(all_nodes) + total_items_prior,
                         "total": total_count, "has_more": has_next,
