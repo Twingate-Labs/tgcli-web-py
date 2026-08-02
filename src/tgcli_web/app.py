@@ -58,26 +58,13 @@ class EntityDef:
     singleton: bool = False
 
 
-# The upstream LIST_ACCOUNTS query hardcodes after:null so it can't paginate.
-_LIST_ACCOUNTS_PAGINATED = """
-query listServiceAccounts($cursor: String!) {
-  serviceAccounts(after: $cursor, first: null) {
-    pageInfo { endCursor hasNextPage }
-    edges { node {
-      id name createdAt updatedAt
-      resources { edges { node { id name } } }
-      keys { edges { node { id name createdAt expiresAt revokedAt updatedAt status } } }
-    } }
-  }
-}
-"""
 
 EXPORT_REGISTRY: list[EntityDef] = [
     EntityDef("remote_networks",  "Remote Networks",    net_q.LIST_NETWORKS,      "remoteNetworks",   importable=True, import_order=1),
     EntityDef("connectors",       "Connectors",         conn_q.LIST_CONNECTORS,   "connectors",       importable=True, import_order=2),
     EntityDef("groups",           "Groups",             grp_q.LIST_GROUPS,        "groups",           importable=True, import_order=3),
     EntityDef("resources",        "Resources",          res_q.LIST_RESOURCES,     "resources",        importable=True, import_order=4),
-    EntityDef("service_accounts", "Service Accounts",   _LIST_ACCOUNTS_PAGINATED, "serviceAccounts",  importable=True, import_order=5),
+    EntityDef("service_accounts", "Service Accounts",   acc_q.LIST_ACCOUNTS,      "serviceAccounts",  importable=True, import_order=5),
     EntityDef("users",            "Users",              usr_q.LIST_USERS,         "users",            importable=True, import_order=6),
     EntityDef("security_policies","Security Policies",  pol_q.LIST_POLICIES,      "securityPolicies", reason="Read-only API"),
     EntityDef("devices",          "Devices",            dev_q.LIST_DEVICES,       "devices",          reason="Devices self-register"),
@@ -335,19 +322,26 @@ async def browse_entity(entity_key: str, session: str = Query(...)):
     client = _make_client(session)
     try:
         if entity.singleton:
-            variables = None
             if entity.key == "dns_security":
                 try:
                     from tgcli.queries import dnssec as dns_q_mod
                     list_result = await asyncio.to_thread(client.execute, dns_q_mod.LIST_DNS_PROFILES, None)
                     profiles = list_result.get("data", {}).get("dnsFilteringProfiles", [])
-                    if profiles:
-                        variables = {"id": profiles[0]["id"]}
-                except Exception:
-                    pass
-            result = await asyncio.to_thread(client.execute, entity.query, variables)
-            node = result.get("data", {}).get(entity.data_key, {})
-            raw = [node] if node else []
+                    raw = []
+                    for prof in profiles:
+                        detail = await asyncio.to_thread(client.execute, entity.query, {"id": prof["id"]})
+                        node = detail.get("data", {}).get(entity.data_key, {})
+                        if node:
+                            raw.append(node)
+                    if len(raw) > 1:
+                        entity = EntityDef(entity.key, entity.label, entity.query, entity.data_key,
+                                           paginated=False, singleton=False)
+                except Exception as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=500)
+            else:
+                result = await asyncio.to_thread(client.execute, entity.query, None)
+                node = result.get("data", {}).get(entity.data_key, {})
+                raw = [node] if node else []
         else:
             pages = await asyncio.to_thread(
                 client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
@@ -619,7 +613,7 @@ async def health_dashboard(session: str = Query(...)):
             fetch_paginated(res_q.LIST_RESOURCES, "resources"),
             fetch_paginated(usr_q.LIST_USERS, "users"),
             fetch_paginated(grp_q.LIST_GROUPS, "groups"),
-            fetch_paginated(_LIST_ACCOUNTS_PAGINATED, "serviceAccounts"),
+            fetch_paginated(acc_q.LIST_ACCOUNTS, "serviceAccounts"),
             fetch_paginated(dev_q.LIST_DEVICES, "devices"),
             fetch_paginated(dev_q.LIST_SERIAL_NUMBERS, "serialNumbers"),
             fetch_paginated(pol_q.LIST_POLICIES, "securityPolicies"),
@@ -827,6 +821,80 @@ async def get_versions():
         except Exception:
             versions[pkg] = "unknown"
     return versions
+
+
+@app.get("/api/cli-info")
+async def cli_info():
+    import importlib.metadata, subprocess
+    info: dict[str, Any] = {}
+    try:
+        info["version"] = importlib.metadata.version("tgcli")
+    except Exception:
+        info["version"] = "unknown"
+    try:
+        dist = importlib.metadata.distribution("tgcli")
+        direct_url = dist.read_text("direct_url.json")
+        if direct_url:
+            import json as _json
+            du = _json.loads(direct_url)
+            info["source"] = du.get("url", "").replace("file://", "")
+            info["editable"] = du.get("dir_info", {}).get("editable", False)
+        else:
+            info["source"] = str(dist._path) if hasattr(dist, '_path') else "unknown"
+            info["editable"] = False
+    except Exception:
+        info["source"] = "unknown"
+        info["editable"] = False
+    if info.get("editable") and info.get("source"):
+        try:
+            src = info["source"]
+            branch = await asyncio.to_thread(
+                subprocess.run, ["git", "-C", src, "branch", "--show-current"],
+                capture_output=True, text=True, timeout=5)
+            info["branch"] = branch.stdout.strip()
+            branches = await asyncio.to_thread(
+                subprocess.run, ["git", "-C", src, "branch", "-a", "--format=%(refname:short)"],
+                capture_output=True, text=True, timeout=5)
+            info["branches"] = [b.strip() for b in branches.stdout.strip().split("\n") if b.strip()]
+        except Exception:
+            info["branch"] = "unknown"
+            info["branches"] = []
+    return info
+
+
+@app.post("/api/cli/switch-branch")
+async def cli_switch_branch(body: dict):
+    import subprocess
+    branch = body.get("branch", "").strip()
+    if not branch:
+        return JSONResponse({"error": "Branch name required"}, status_code=400)
+    info = await cli_info()
+    if not info.get("editable") or not info.get("source"):
+        return JSONResponse({"error": "CLI is not an editable install"}, status_code=400)
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run, ["git", "-C", info["source"], "checkout", branch],
+            capture_output=True, text=True, timeout=15)
+        if result.returncode != 0:
+            return JSONResponse({"error": result.stderr.strip()}, status_code=400)
+        return {"ok": True, "branch": branch, "message": "Restart server to apply changes"}
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+@app.post("/api/cli/pull")
+async def cli_pull():
+    import subprocess
+    info = await cli_info()
+    if not info.get("editable") or not info.get("source"):
+        return JSONResponse({"error": "CLI is not an editable install"}, status_code=400)
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run, ["git", "-C", info["source"], "pull"],
+            capture_output=True, text=True, timeout=30)
+        return {"ok": result.returncode == 0, "output": result.stdout[-500:], "error": result.stderr[-500:]}
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
 
 
 _request_config: dict[str, dict[str, int]] = {}
@@ -2650,9 +2718,10 @@ function toggleReadOnly() {
 
 /* ── Settings Modal ───────────────────────────────────────── */
 async function openSettings() {
-  const [cfg, ver] = await Promise.all([
+  const [cfg, ver, cli] = await Promise.all([
     fetch('/api/config?session=' + encodeURIComponent(S.session || '')).then(r => r.json()),
-    fetch('/api/versions').then(r => r.json()).catch(() => ({}))
+    fetch('/api/versions').then(r => r.json()).catch(() => ({})),
+    fetch('/api/cli-info').then(r => r.json()).catch(() => ({}))
   ]);
   openModal('Settings', ''
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">API Rate Limits <span style="text-transform:none;letter-spacing:0">(adjust if your account has custom limits)</span></div>'
@@ -2678,6 +2747,22 @@ async function openSettings() {
     + S.notifications.slice(-5).map(n => '<div style="font-family:var(--mono);font-size:11px;padding:var(--sp-1) 0;border-bottom:1px solid rgba(128,128,128,.1)"><span style="color:var(--dim)">' + esc(n.time) + '</span> <span style="color:var(--err)">' + esc(n.msg) + '</span></div>').join('')
     + '</div>' : '')
     + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
+    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">CLI Dependency</div>'
+    + '<div style="font-family:var(--mono);font-size:11px;margin-bottom:var(--sp-2)">'
+    + '<div>Package: tgcli <span style="color:var(--accent)">' + esc(cli.version || '?') + '</span></div>'
+    + (cli.editable ? '<div>Source: ' + esc((cli.source || '').split('/').slice(-2).join('/')) + ' (editable)</div>' : '')
+    + (cli.branch ? '<div>Branch: <strong style="color:var(--bright)">' + esc(cli.branch) + '</strong></div>' : '')
+    + '</div>'
+    + (cli.editable && cli.branches?.length ? '<div style="display:flex;gap:var(--sp-2);align-items:center;margin-bottom:var(--sp-2)">'
+      + '<select id="cli-branch-sel" style="background:var(--input);border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius:4px;font-family:var(--mono);font-size:11px">'
+      + cli.branches.map(b => '<option value="' + esc(b) + '"' + (b === cli.branch ? ' selected' : '') + '>' + esc(b) + '</option>').join('')
+      + '</select>'
+      + '<button class="btn btn-s btn-xs" onclick="switchCliBranch()">Switch</button>'
+      + '<button class="btn btn-s btn-xs" onclick="pullCli()">Pull</button>'
+      + '<span id="cli-status" style="font-size:10px;color:var(--dim)"></span>'
+      + '</div>' : '')
+    + '</div>'
+    + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Versions</div>'
     + '<div style="font-family:var(--mono);font-size:12px;display:flex;gap:var(--sp-4);margin-bottom:var(--sp-3)">'
     + '<span>tgcli: <span style="color:var(--accent)">' + esc(ver.tgcli || '?') + '</span></span>'
@@ -2689,6 +2774,30 @@ async function openSettings() {
     { label: 'Cancel', cls: 'btn-s', action: closeModal },
     { label: 'Save', cls: 'btn-p', action: saveSettings }
   ]);
+}
+
+async function switchCliBranch() {
+  const sel = document.getElementById('cli-branch-sel');
+  const status = document.getElementById('cli-status');
+  if (!sel?.value) return;
+  status.textContent = 'Switching...'; status.style.color = 'var(--dim)';
+  try {
+    const r = await fetch('/api/cli/switch-branch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ branch: sel.value }) });
+    const d = await r.json();
+    if (d.ok) { status.textContent = 'Switched! Restart server.'; status.style.color = 'var(--accent)'; }
+    else { status.textContent = d.error || 'Failed'; status.style.color = 'var(--err)'; }
+  } catch (e) { status.textContent = e.message; status.style.color = 'var(--err)'; }
+}
+
+async function pullCli() {
+  const status = document.getElementById('cli-status');
+  status.textContent = 'Pulling...'; status.style.color = 'var(--dim)';
+  try {
+    const r = await fetch('/api/cli/pull', { method: 'POST' });
+    const d = await r.json();
+    if (d.ok) { status.textContent = 'Updated! Restart server.'; status.style.color = 'var(--accent)'; }
+    else { status.textContent = d.error || 'Failed'; status.style.color = 'var(--err)'; }
+  } catch (e) { status.textContent = e.message; status.style.color = 'var(--err)'; }
 }
 
 async function checkUpdates() {
