@@ -74,11 +74,10 @@ _ENTITY_OVERRIDES: dict[str, dict] = {
     "cas":               {"label": "Certificate Authorities"},
     "access_requests":   {"label": "Access Requests"},
     "dlp_policies":      {"label": "DLP Policies",             "reason": "Read-only API"},
-    "dns_profiles":      {"label": "DNS Profiles"},
 }
 
 # Modules that are sub-entities or helpers — skip during auto-discovery
-_SKIP_MODULES = {"keys", "mappings"}
+_SKIP_MODULES = {"keys", "mappings", "dnssec"}
 
 # Sub-entity LIST constants to skip (they query nested edges, not top-level)
 _SKIP_CONSTANTS = {"LIST_GROUP_USERS", "LIST_GROUP_RESOURCES", "LIST_USER_RN_MAPPINGS"}
@@ -163,6 +162,12 @@ def _auto_discover_entities() -> list[EntityDef]:
                             singleton=True,
                             reason=reason,
                         ))
+
+    entries.append(EntityDef(
+        key="dns_security", label="DNS Security", query=dns_q.SHOW_DNS_PROFILE,
+        data_key="dnsFilteringProfile", paginated=False, singleton=True,
+        reason="Separate config flow",
+    ))
 
     entries.sort(key=lambda e: (not e.importable, e.import_order, e.label))
     return entries
