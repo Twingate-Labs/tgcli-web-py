@@ -2189,11 +2189,7 @@ function updateHealthFromBrowse(entityKey, count) {
 }
 
 function tryAutoPopulateHealth() {
-  const built = buildHealthFromBrowseCache();
-  if (built) {
-    const filled = Object.values(built).filter(v => v.total > 0).length;
-    if (filled >= 3) { renderHealth(built); updatePillsFromHealth(built); }
-  }
+  renderHealthEmpty();
 }
 
 /* ── Relationship Views ────────────────────────────────────── */
@@ -2291,14 +2287,19 @@ function loadHealthFromCache() {
 }
 
 function renderHealthEmpty() {
-  function row(label) { return '<div class="health-row"><span class="hr-label">' + label + '</span><span class="hr-stats"><span class="hr-dim">&mdash;</span></span></div>'; }
+  const built = buildHealthFromBrowseCache();
+  function row(label, hKey) {
+    const val = built?.[hKey]?.total;
+    const txt = val > 0 ? '<span class="hr-dim">' + val + ' total</span>' : '<span class="hr-dim">&mdash;</span>';
+    return '<div class="health-row"><span class="hr-label">' + label + '</span><span class="hr-stats">' + txt + '</span></div>';
+  }
   const g = document.getElementById('health-grid');
   g.innerHTML =
-    '<div class="health-card"><div class="health-cat">Network</div>' + row('Networks') + row('Connectors') + row('Resources') + '</div>'
-    + '<div class="health-card"><div class="health-cat">Team</div>' + row('Users') + row('Groups') + row('Svc Accounts') + '</div>'
-    + '<div class="health-card"><div class="health-cat">Devices</div>' + row('Devices') + row('Serials') + '</div>'
-    + '<div class="health-card"><div class="health-cat">Policies</div>' + row('Security Policies')
-    + '<div style="margin-top:var(--sp-3)"><button class="btn btn-s btn-xs" onclick="loadHealthDashboard()">Fetch All Counts</button></div></div>';
+    '<div class="health-card"><div class="health-cat">Network</div>' + row('Networks', 'networks') + row('Connectors', 'connectors') + row('Resources', 'resources') + '</div>'
+    + '<div class="health-card"><div class="health-cat">Team</div>' + row('Users', 'users') + row('Groups', 'groups') + row('Svc Accounts', 'service_accounts') + '</div>'
+    + '<div class="health-card"><div class="health-cat">Devices</div>' + row('Devices', 'devices') + row('Serials', 'serial_numbers') + '</div>'
+    + '<div class="health-card"><div class="health-cat">Policies</div>' + row('Security Policies', 'security_policies')
+    + '<div style="margin-top:var(--sp-3)"><button class="btn btn-p btn-xs" onclick="loadHealthDashboard()">Fetch Full Details</button></div></div>';
   document.getElementById('health-panel').style.display = 'block';
 }
 
