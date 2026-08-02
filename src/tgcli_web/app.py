@@ -442,6 +442,7 @@ async def browse_entity_stream(
     resume_cursor: str = Query(""), resume_page: int = Query(0),
     resume_items: int = Query(0), total: int = Query(0),
     reads_per_min: int = Query(0), max_retries: int = Query(0),
+    max_concurrent: int = Query(0), page_size: int = Query(0),
 ):
     entity = ENTITY_MAP.get(entity_key)
     if not entity or not entity.paginated:
@@ -450,6 +451,10 @@ async def browse_entity_stream(
         _request_config.setdefault(session, {})["reads_per_min"] = reads_per_min
     if max_retries > 0:
         _request_config.setdefault(session, {})["max_retries"] = max_retries
+    if max_concurrent > 0:
+        _request_config.setdefault(session, {})["max_concurrent"] = max_concurrent
+    if page_size > 0:
+        _request_config.setdefault(session, {})["page_size"] = page_size
     return StreamingResponse(
         _browse_stream(entity, session, resume_cursor, resume_page, resume_items, total),
         media_type="text/event-stream",
@@ -463,96 +468,91 @@ async def _browse_stream(
 ) -> AsyncGenerator[str, None]:
     client = _make_client(session)
     all_nodes: list[dict] = []
-    cursor = resume_cursor or "0"
-    has_next = True
-    page_num = resume_page
-    total_items_prior = resume_items
 
     import time as _time
     cfg = _request_config.get(session, {})
     max_retries = cfg.get("max_retries", 3)
     reads_per_min = cfg.get("reads_per_min", 60)
-    min_interval = 60.0 / reads_per_min if reads_per_min > 0 else 1.0
-    last_request_time = 0.0
+    page_size = cfg.get("page_size", 50)
+    max_concurrent = cfg.get("max_concurrent", 10)
 
-    total_count = known_total or None
-    use_separate_count = not resume_cursor
-
-    async def _fetch_page(cur: str) -> dict | None:
-        """Fetch a single page with retry on 429."""
-        nonlocal last_request_time
-        now = _time.time()
-        elapsed = now - last_request_time
-        if last_request_time > 0 and elapsed < min_interval:
-            await asyncio.sleep(min_interval - elapsed)
-        last_request_time = _time.time()
+    async def _fetch_page(offset: str) -> dict | None:
         for attempt in range(max_retries + 1):
             try:
                 return await asyncio.to_thread(
-                    client.execute_once, entity.query, {"cursor": cur})
+                    client.execute_once, entity.query, {"cursor": offset})
             except TwingateThrottleError as exc:
                 if attempt >= max_retries:
                     return None
                 await asyncio.sleep(exc.retry_after)
         return None
 
-    yield _sse({"type": "start", "entity": entity.key, "label": entity.label, "total": total_count})
+    yield _sse({"type": "start", "entity": entity.key, "label": entity.label, "total": known_total or None})
+
     try:
-        prefetch: asyncio.Task | None = None
-        prefetch_cursor: str = ""
+        # Phase 1: fetch first page to get totalCount
+        start_offset = resume_cursor or "0"
+        result = await _fetch_page(start_offset)
+        if result is None:
+            yield _sse({"type": "error", "message": "Failed to fetch first page"})
+            return
 
-        while has_next:
-            page_num += 1
+        page_data = result["data"][entity.data_key]
+        nodes = [e["node"] for e in page_data.get("edges", [])]
+        all_nodes.extend(nodes)
+        total_count = page_data.get("totalCount") or known_total or len(nodes)
 
-            if prefetch and prefetch_cursor == cursor:
-                result = await prefetch
-                prefetch = None
-            else:
-                if prefetch:
-                    prefetch.cancel()
-                    prefetch = None
-                result = await _fetch_page(cursor)
+        yield _sse({"type": "progress", "page": 1, "items": len(all_nodes),
+                    "total": total_count, "has_more": total_count > len(all_nodes),
+                    "cursor": start_offset})
 
-            if result is None:
-                yield _sse({"type": "error", "message": f"Rate limit exceeded after {max_retries} retries",
-                            "cursor": cursor, "page": page_num, "items": len(all_nodes) + total_items_prior})
-                return
+        # Phase 2: calculate remaining offsets and fetch concurrently
+        start_num = int(start_offset) if start_offset.isdigit() else 0
+        remaining_offsets = [str(i) for i in range(start_num + page_size, total_count, page_size)]
 
-            page_data = result["data"][entity.data_key]
-            edges = page_data["edges"]
-            nodes = [e["node"] for e in edges]
-            all_nodes.extend(nodes)
-            page_info = page_data["pageInfo"]
-            has_next = page_info.get("hasNextPage", False)
-            if has_next:
-                cursor = page_info["endCursor"]
-                prefetch_cursor = cursor
-                prefetch = asyncio.create_task(_fetch_page(cursor))
+        if remaining_offsets:
+            budget = reads_per_min - 1
+            batch_num = 1
 
-            # Try to get totalCount from response (if upstream CLI adds it)
-            if not total_count and "totalCount" in page_data:
-                total_count = page_data["totalCount"]
-            # Fallback: separate count query on first page only
-            if not total_count and use_separate_count and page_num == 1:
-                use_separate_count = False
-                try:
-                    count_q = f'{{ {entity.data_key}(first: 1) {{ totalCount }} }}'
-                    count_result = await asyncio.to_thread(client.execute, count_q, None)
-                    total_count = count_result.get("data", {}).get(entity.data_key, {}).get("totalCount")
-                except Exception:
-                    pass
+            while remaining_offsets:
+                batch_size = min(len(remaining_offsets), max_concurrent, max(1, budget))
+                batch = remaining_offsets[:batch_size]
+                remaining_offsets = remaining_offsets[batch_size:]
 
-            yield _sse({"type": "progress", "page": page_num,
-                        "items": len(all_nodes) + total_items_prior,
-                        "total": total_count, "has_more": has_next,
-                        "cursor": cursor})
+                t0 = _time.time()
+                results = await asyncio.gather(*[_fetch_page(off) for off in batch])
+
+                throttled = False
+                for r in results:
+                    if r is None:
+                        throttled = True
+                        continue
+                    pd = r["data"][entity.data_key]
+                    all_nodes.extend(e["node"] for e in pd.get("edges", []))
+
+                batch_num += 1
+                yield _sse({"type": "progress", "page": batch_num,
+                            "items": len(all_nodes), "total": total_count,
+                            "has_more": len(remaining_offsets) > 0,
+                            "cursor": batch[-1], "batch_size": len(batch),
+                            "elapsed": round(_time.time() - t0, 2)})
+
+                if throttled:
+                    yield _sse({"type": "throttled", "retry_after": 30,
+                                "items": len(all_nodes), "remaining": len(remaining_offsets)})
+
+                budget -= batch_size
+                if budget <= 0 and remaining_offsets:
+                    yield _sse({"type": "pacing", "wait": 60, "rate": reads_per_min,
+                                "reason": "rate limit budget exhausted, waiting 60s"})
+                    await asyncio.sleep(60)
+                    budget = reads_per_min
+
     except Exception as exc:
-        yield _sse({"type": "error", "message": str(exc),
-                    "cursor": cursor, "page": page_num,
-                    "items": len(all_nodes) + total_items_prior})
+        yield _sse({"type": "error", "message": str(exc), "items": len(all_nodes)})
         return
-    rows_all = all_nodes
-    rows = [_flatten_node(n) for n in rows_all]
+
+    rows = [_flatten_node(n) for n in all_nodes]
     columns = _auto_columns(rows, entity.key)
     yield _sse({"type": "complete", "entity": entity.key, "label": entity.label,
                 "columns": columns, "rows": rows, "count": len(rows)})
@@ -1015,7 +1015,7 @@ _request_config: dict[str, dict[str, int]] = {}
 
 @app.get("/api/config")
 async def get_config(session: str = Query("")):
-    defaults = {"max_retries": 3, "throttle_wait": 60, "timeout": 30, "reads_per_min": 60, "writes_per_min": 20}
+    defaults = {"max_retries": 3, "throttle_wait": 60, "timeout": 30, "reads_per_min": 60, "writes_per_min": 20, "page_size": 50, "max_concurrent": 10}
     return {**defaults, **_request_config.get(session, {})}
 
 
@@ -1023,7 +1023,7 @@ async def get_config(session: str = Query("")):
 async def set_config(body: dict):
     session = body.get("session", "")
     cfg = {}
-    for key in ("max_retries", "throttle_wait", "timeout", "reads_per_min", "writes_per_min"):
+    for key in ("max_retries", "throttle_wait", "timeout", "reads_per_min", "writes_per_min", "page_size", "max_concurrent"):
         if key in body and isinstance(body[key], int):
             cfg[key] = body[key]
     _request_config[session] = cfg
@@ -2894,6 +2894,8 @@ async function openSettings() {
     + '<div class="settings-grid">'
     + '<div class="settings-field"><label>Reads / min</label><input type="number" id="cfg-reads" value="' + (cfg.reads_per_min||60) + '" min="1" max="10000"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 60. Set higher to remove client-side pacing (API latency is typically the bottleneck). 429 retries still apply.</div></div>'
     + '<div class="settings-field"><label>Writes / min</label><input type="number" id="cfg-writes" value="' + (cfg.writes_per_min||20) + '" min="1" max="10000"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 20. Applies to import/create operations.</div></div>'
+    + '<div class="settings-field"><label>Max concurrent</label><input type="number" id="cfg-concurrent" value="' + (cfg.max_concurrent||10) + '" min="1" max="50"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 10. Max parallel API requests per browse. Higher = faster but uses more API quota.</div></div>'
+    + '<div class="settings-field"><label>Page size</label><input type="number" id="cfg-pagesize" value="' + (cfg.page_size||50) + '" min="1" max="500"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 50. Items per page (API max is typically 50).</div></div>'
     + '</div>'
     + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Retry Settings</div>'
@@ -3009,7 +3011,9 @@ function saveSettings() {
     writes_per_min: parseInt(document.getElementById('cfg-writes').value) || 20,
     max_retries: parseInt(document.getElementById('cfg-retries').value) || 3,
     throttle_wait: parseInt(document.getElementById('cfg-throttle').value) || 60,
-    timeout: parseInt(document.getElementById('cfg-timeout').value) || 30
+    timeout: parseInt(document.getElementById('cfg-timeout').value) || 30,
+    max_concurrent: parseInt(document.getElementById('cfg-concurrent').value) || 10,
+    page_size: parseInt(document.getElementById('cfg-pagesize').value) || 50
   };
   fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
   localStorage.setItem('tg-cache-ttl', parseInt(document.getElementById('cfg-cache').value) || 30);
