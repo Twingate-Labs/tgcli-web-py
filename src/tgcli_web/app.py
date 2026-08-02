@@ -467,116 +467,53 @@ async def _browse_stream(
     resume_items: int = 0, known_total: int = 0,
 ) -> AsyncGenerator[str, None]:
     client = _make_client(session)
-    all_nodes: list[dict] = []
-
-    import time as _time
     cfg = _request_config.get(session, {})
-    max_retries = cfg.get("max_retries", 3)
     reads_per_min = cfg.get("reads_per_min", 60)
     page_size = cfg.get("page_size", 50)
     max_concurrent = cfg.get("max_concurrent", 10)
 
-    async def _fetch_page(offset: str) -> dict | None:
-        for attempt in range(max_retries + 1):
-            try:
-                return await asyncio.to_thread(
-                    client.execute_once, entity.query, {"cursor": offset})
-            except TwingateThrottleError as exc:
-                if attempt >= max_retries:
-                    return None
-                await asyncio.sleep(exc.retry_after)
-        return None
+    queue: asyncio.Queue = asyncio.Queue()
+    _DONE = object()
 
-    seen_ids: set[str] = set()
+    def _on_progress(items: int, total: int, batch: int) -> None:
+        queue.put_nowait({"type": "progress", "page": batch,
+                          "items": items, "total": total, "has_more": items < total})
 
-    def _collect_nodes(result: dict) -> list[dict]:
-        """Extract nodes from a page result, deduplicating by ID."""
-        nodes = []
-        for edge in result["data"][entity.data_key].get("edges", []):
-            node = edge["node"]
-            nid = node.get("id")
-            if nid and nid in seen_ids:
-                continue
-            if nid:
-                seen_ids.add(nid)
-            nodes.append(node)
-        return nodes
+    def _on_throttle(failed: int, retry_after: int) -> None:
+        queue.put_nowait({"type": "throttled", "retry_after": retry_after, "failed": failed})
+
+    async def _run() -> list[dict]:
+        try:
+            result = await asyncio.to_thread(
+                client.paginate_parallel,
+                entity.query, entity.data_key,
+                reads_per_min=reads_per_min,
+                max_concurrent=max_concurrent,
+                page_size=page_size,
+                on_progress=_on_progress,
+                on_throttle=_on_throttle,
+            )
+            queue.put_nowait(_DONE)
+            return result
+        except Exception as exc:
+            queue.put_nowait({"type": "error", "message": str(exc)})
+            queue.put_nowait(_DONE)
+            return []
 
     yield _sse({"type": "start", "entity": entity.key, "label": entity.label, "total": known_total or None})
 
-    try:
-        # Phase 1: fetch first page to get totalCount
-        start_offset = resume_cursor or "0"
-        result = await _fetch_page(start_offset)
-        if result is None:
-            yield _sse({"type": "error", "message": "Failed to fetch first page"})
-            return
+    task = asyncio.create_task(_run())
 
-        page_data = result["data"][entity.data_key]
-        all_nodes.extend(_collect_nodes(result))
-        total_count = page_data.get("totalCount") or known_total or len(all_nodes)
+    while True:
+        evt = await queue.get()
+        if evt is _DONE:
+            break
+        yield _sse(evt)
 
-        yield _sse({"type": "progress", "page": 1, "items": len(all_nodes),
-                    "total": total_count, "has_more": total_count > len(all_nodes),
-                    "cursor": start_offset})
+    all_nodes = await task
 
-        # Phase 2: calculate remaining cursors and fetch concurrently
-        # Cursors are base64("arrayconnection:N") where N is the last item index
-        import base64 as _b64
-        def _make_cursor(last_index: int) -> str:
-            return _b64.b64encode(f"arrayconnection:{last_index}".encode()).decode()
-
-        remaining_cursors = [_make_cursor(i) for i in range(page_size - 1, total_count, page_size)]
-
-        if remaining_cursors:
-            budget = reads_per_min - 1
-            batch_num = 1
-
-            while remaining_cursors:
-                batch_size = min(len(remaining_cursors), max_concurrent, max(1, budget))
-                batch = remaining_cursors[:batch_size]
-                remaining_cursors = remaining_cursors[batch_size:]
-
-                t0 = _time.time()
-                results = await asyncio.gather(
-                    *[_fetch_page(cur) for cur in batch], return_exceptions=True)
-
-                failed_cursors: list[str] = []
-                for cur, r in zip(batch, results):
-                    if isinstance(r, Exception) or r is None:
-                        failed_cursors.append(cur)
-                        continue
-                    all_nodes.extend(_collect_nodes(r))
-
-                # Retry failed cursors individually
-                if failed_cursors:
-                    yield _sse({"type": "throttled", "retry_after": 30,
-                                "failed": len(failed_cursors),
-                                "items": len(all_nodes), "remaining": len(remaining_cursors)})
-                    await asyncio.sleep(30)
-                    for cur in failed_cursors:
-                        retry_result = await _fetch_page(cur)
-                        if retry_result:
-                            all_nodes.extend(_collect_nodes(retry_result))
-                        budget -= 1
-
-                batch_num += 1
-                yield _sse({"type": "progress", "page": batch_num,
-                            "items": len(all_nodes), "total": total_count,
-                            "has_more": len(remaining_cursors) > 0,
-                            "cursor": batch[-1], "batch_size": len(batch),
-                            "elapsed": round(_time.time() - t0, 2)})
-
-                budget -= batch_size
-                if budget <= 0 and remaining_cursors:
-                    yield _sse({"type": "pacing", "wait": 60, "rate": reads_per_min,
-                                "reason": "rate limit budget exhausted, waiting 60s"})
-                    await asyncio.sleep(60)
-                    budget = reads_per_min
-
-    except Exception as exc:
-        yield _sse({"type": "error", "message": str(exc), "items": len(all_nodes)})
-        return
+    if not all_nodes and not task.exception():
+        pass
 
     rows = [_flatten_node(n) for n in all_nodes]
     columns = _auto_columns(rows, entity.key)
