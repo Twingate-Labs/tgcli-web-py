@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Entity registry — add one line here when the CLI gains a new entity type
+# Entity registry — auto-discovered from tgcli.queries.* modules
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -58,46 +58,120 @@ class EntityDef:
     singleton: bool = False
 
 
+# Override config: keys that need special handling beyond auto-detection.
+# Anything not listed here gets sensible defaults from the query module.
+_ENTITY_OVERRIDES: dict[str, dict] = {
+    # Keys derived from LIST_* constant names: LIST_NETWORKS → "networks"
+    "networks":          {"label": "Remote Networks",          "import_order": 1},
+    "connectors":        {"import_order": 2},
+    "groups":            {"import_order": 3},
+    "resources":         {"import_order": 4},
+    "accounts":          {"label": "Service Accounts",         "import_order": 5},
+    "users":             {"import_order": 6},
+    "policies":          {"label": "Security Policies",        "reason": "Read-only API"},
+    "devices":           {"reason": "Devices self-register"},
+    "serial_numbers":    {"label": "Serial Numbers",           "reason": "Managed via device trust"},
+    "cas":               {"label": "Certificate Authorities"},
+    "access_requests":   {"label": "Access Requests"},
+    "dlp_policies":      {"label": "DLP Policies",             "reason": "Read-only API"},
+    "dns_profiles":      {"label": "DNS Profiles"},
+}
 
-EXPORT_REGISTRY: list[EntityDef] = [
-    EntityDef("remote_networks",  "Remote Networks",    net_q.LIST_NETWORKS,      "remoteNetworks",   importable=True, import_order=1),
-    EntityDef("connectors",       "Connectors",         conn_q.LIST_CONNECTORS,   "connectors",       importable=True, import_order=2),
-    EntityDef("groups",           "Groups",             grp_q.LIST_GROUPS,        "groups",           importable=True, import_order=3),
-    EntityDef("resources",        "Resources",          res_q.LIST_RESOURCES,     "resources",        importable=True, import_order=4),
-    EntityDef("service_accounts", "Service Accounts",   acc_q.LIST_ACCOUNTS,      "serviceAccounts",  importable=True, import_order=5),
-    EntityDef("users",            "Users",              usr_q.LIST_USERS,         "users",            importable=True, import_order=6),
-    EntityDef("security_policies","Security Policies",  pol_q.LIST_POLICIES,      "securityPolicies", reason="Read-only API"),
-    EntityDef("devices",          "Devices",            dev_q.LIST_DEVICES,       "devices",          reason="Devices self-register"),
-    EntityDef("serial_numbers",   "Serial Numbers",     dev_q.LIST_SERIAL_NUMBERS,"serialNumbers",    reason="Managed via device trust"),
-    EntityDef("dns_security",     "DNS Security",       dns_q.SHOW_DNS_PROFILE,   "dnsFilteringProfile",  paginated=False, singleton=True, reason="Separate config flow"),
-]
+# Modules that are sub-entities or helpers — skip during auto-discovery
+_SKIP_MODULES = {"keys", "mappings"}
 
-ENTITY_MAP = {e.key: e for e in EXPORT_REGISTRY}
+# Sub-entity LIST constants to skip (they query nested edges, not top-level)
+_SKIP_CONSTANTS = {"LIST_GROUP_USERS", "LIST_GROUP_RESOURCES", "LIST_USER_RN_MAPPINGS"}
 
 
-def _check_missing_entities():
-    """Warn about CLI query modules not in EXPORT_REGISTRY."""
-    import importlib, pkgutil
-    try:
-        import tgcli.queries as qpkg
-        known_keys = {e.key for e in EXPORT_REGISTRY}
-        known_mods = set()
-        for e in EXPORT_REGISTRY:
-            mod_ref = str(e.query)[:50]
-            known_mods.add(e.key)
-        covered_mods = {"accounts", "connectors", "devices", "dnssec", "groups",
-                        "keys", "mappings", "networks", "policies", "resources", "users"}
-        for _, mod_name, _ in pkgutil.iter_modules(qpkg.__path__):
-            if mod_name.startswith("_") or mod_name in covered_mods:
+def _auto_discover_entities() -> list[EntityDef]:
+    """Scan tgcli.queries.* for LIST_* constants and build EntityDef entries."""
+    import importlib
+    import pkgutil
+    import re
+
+    import tgcli.queries as qpkg
+
+    entries: list[EntityDef] = []
+    seen_data_keys: set[str] = set()
+
+    for _, mod_name, _ in sorted(pkgutil.iter_modules(qpkg.__path__)):
+        if mod_name.startswith("_") or mod_name in _SKIP_MODULES:
+            continue
+
+        mod = importlib.import_module(f"tgcli.queries.{mod_name}")
+        attrs = {a: getattr(mod, a) for a in dir(mod)
+                 if not a.startswith("_") and isinstance(getattr(mod, a), str)}
+
+        has_create = any(a.startswith("CREATE_") for a in attrs)
+        list_queries = [(a, v) for a, v in attrs.items()
+                        if a.startswith("LIST_") and a not in _SKIP_CONSTANTS]
+
+        for attr_name, query in list_queries:
+            match = re.search(r'(?:query|mutation)\s+\w+[^{]*\{[^}]*?(\w+)\s*\(', query)
+            if not match:
+                match = re.search(r'\{\s*(\w+)\s*[\({]', query)
+            if not match:
                 continue
-            mod = importlib.import_module(f"tgcli.queries.{mod_name}")
-            has_list = any(a.startswith("LIST_") for a in dir(mod) if isinstance(getattr(mod, a, None), str))
-            if has_list:
-                logger.warning("tgcli.queries.%s has LIST_* queries but no EntityDef in EXPORT_REGISTRY", mod_name)
-    except Exception:
-        pass
 
-_check_missing_entities()
+            data_key = match.group(1)
+            if data_key in seen_data_keys:
+                continue
+            seen_data_keys.add(data_key)
+
+            paginated = "pageInfo" in query and "edges" in query
+
+            entity_key = attr_name[5:].lower()
+
+            overrides = _ENTITY_OVERRIDES.get(entity_key, {})
+            label = overrides.get("label", entity_key.replace("_", " ").title())
+            import_order = overrides.get("import_order", 99)
+            reason = overrides.get("reason", "")
+            importable = has_create and not reason
+
+            entries.append(EntityDef(
+                key=entity_key,
+                label=label,
+                query=query,
+                data_key=data_key,
+                paginated=paginated,
+                importable=importable,
+                import_order=import_order,
+                reason=reason,
+            ))
+
+        # Handle singleton entities (SHOW_* with no LIST_*)
+        if not list_queries:
+            show_queries = [(a, v) for a, v in attrs.items() if a.startswith("SHOW_")]
+            if show_queries:
+                attr_name, query = show_queries[0]
+                match = re.search(r'(?:query|mutation)\s+\w+[^{]*\{[^}]*?(\w+)\s*\(', query)
+                if match:
+                    data_key = match.group(1)
+                    if data_key not in seen_data_keys:
+                        seen_data_keys.add(data_key)
+                        entity_key = attr_name[5:].lower()
+                        overrides = _ENTITY_OVERRIDES.get(entity_key, {})
+                        label = overrides.get("label", entity_key.replace("_", " ").title())
+                        reason = overrides.get("reason", "")
+                        entries.append(EntityDef(
+                            key=entity_key,
+                            label=label,
+                            query=query,
+                            data_key=data_key,
+                            paginated=False,
+                            singleton=True,
+                            reason=reason,
+                        ))
+
+    entries.sort(key=lambda e: (not e.importable, e.import_order, e.label))
+    return entries
+
+
+EXPORT_REGISTRY: list[EntityDef] = _auto_discover_entities()
+ENTITY_MAP = {e.key: e for e in EXPORT_REGISTRY}
+logger.info("Auto-discovered %d entities from tgcli.queries: %s",
+            len(EXPORT_REGISTRY), [e.key for e in EXPORT_REGISTRY])
 
 BROWSE_HINTS: dict[str, list[str]] = {
     "resources": ["name", "isActive", "address.value", "remoteNetwork.name", "alias", "routingMode"],
