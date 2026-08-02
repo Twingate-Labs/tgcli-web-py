@@ -478,39 +478,44 @@ async def _browse_stream(
     total_count = known_total or None
     use_separate_count = not resume_cursor
 
+    async def _fetch_page(cur: str) -> dict | None:
+        """Fetch a single page with retry on 429."""
+        nonlocal last_request_time
+        now = _time.time()
+        elapsed = now - last_request_time
+        if last_request_time > 0 and elapsed < min_interval:
+            await asyncio.sleep(min_interval - elapsed)
+        last_request_time = _time.time()
+        for attempt in range(max_retries + 1):
+            try:
+                return await asyncio.to_thread(
+                    client.execute_once, entity.query, {"cursor": cur})
+            except TwingateThrottleError as exc:
+                if attempt >= max_retries:
+                    return None
+                await asyncio.sleep(exc.retry_after)
+        return None
+
     yield _sse({"type": "start", "entity": entity.key, "label": entity.label, "total": total_count})
     try:
+        prefetch: asyncio.Task | None = None
+        prefetch_cursor: str = ""
+
         while has_next:
             page_num += 1
-            # Rate ceiling: wait if sending faster than configured limit
-            now = _time.time()
-            elapsed_since_last = now - last_request_time
-            if last_request_time > 0 and elapsed_since_last < min_interval:
-                wait = min_interval - elapsed_since_last
-                yield _sse({"type": "pacing", "wait": round(wait, 1), "rate": reads_per_min})
-                await asyncio.sleep(wait)
-            last_request_time = _time.time()
 
-            result = None
-            for attempt in range(max_retries + 1):
-                try:
-                    result = await asyncio.to_thread(
-                        client.execute_once, entity.query, {"cursor": cursor})
-                    break
-                except TwingateThrottleError as exc:
-                    if attempt >= max_retries:
-                        yield _sse({"type": "error", "message": f"Rate limit exceeded after {max_retries} retries",
-                                    "cursor": cursor, "page": page_num, "items": len(all_nodes) + total_items_prior})
-                        return
-                    yield _sse({"type": "throttled", "retry_after": exc.retry_after,
-                                "attempt": attempt + 1, "max_attempts": max_retries,
-                                "cursor": cursor, "page": page_num,
-                                "items": len(all_nodes) + total_items_prior})
-                    await asyncio.sleep(exc.retry_after)
-                    yield _sse({"type": "retrying", "attempt": attempt + 1})
+            if prefetch and prefetch_cursor == cursor:
+                result = await prefetch
+                prefetch = None
+            else:
+                if prefetch:
+                    prefetch.cancel()
+                    prefetch = None
+                result = await _fetch_page(cursor)
 
             if result is None:
-                yield _sse({"type": "error", "message": "Failed to fetch page"})
+                yield _sse({"type": "error", "message": f"Rate limit exceeded after {max_retries} retries",
+                            "cursor": cursor, "page": page_num, "items": len(all_nodes) + total_items_prior})
                 return
 
             page_data = result["data"][entity.data_key]
@@ -521,6 +526,8 @@ async def _browse_stream(
             has_next = page_info.get("hasNextPage", False)
             if has_next:
                 cursor = page_info["endCursor"]
+                prefetch_cursor = cursor
+                prefetch = asyncio.create_task(_fetch_page(cursor))
 
             # Try to get totalCount from response (if upstream CLI adds it)
             if not total_count and "totalCount" in page_data:
@@ -2885,8 +2892,8 @@ async function openSettings() {
   openModal('Settings', ''
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">API Rate Limits <span style="text-transform:none;letter-spacing:0">(adjust if your account has custom limits)</span></div>'
     + '<div class="settings-grid">'
-    + '<div class="settings-field"><label>Reads / min</label><input type="number" id="cfg-reads" value="' + (cfg.reads_per_min||60) + '" min="1" max="1000"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 60. Twingate may grant higher limits.</div></div>'
-    + '<div class="settings-field"><label>Writes / min</label><input type="number" id="cfg-writes" value="' + (cfg.writes_per_min||20) + '" min="1" max="1000"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 20. Applies to import/create operations.</div></div>'
+    + '<div class="settings-field"><label>Reads / min</label><input type="number" id="cfg-reads" value="' + (cfg.reads_per_min||60) + '" min="1" max="10000"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 60. Set higher to remove client-side pacing (API latency is typically the bottleneck). 429 retries still apply.</div></div>'
+    + '<div class="settings-field"><label>Writes / min</label><input type="number" id="cfg-writes" value="' + (cfg.writes_per_min||20) + '" min="1" max="10000"><div style="font-size:10px;color:var(--dim);margin-top:2px">Default: 20. Applies to import/create operations.</div></div>'
     + '</div>'
     + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Retry Settings</div>'
