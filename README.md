@@ -13,13 +13,36 @@ Opens at [http://127.0.0.1:8080](http://127.0.0.1:8080).
 
 ## Features
 
-- **Browse** — view all entity types (resources, users, groups, connectors, devices, etc.) in auto-generated tables with search and filter
+- **Browse** — view all 15 entity types in auto-generated data grids with search and column sorting
 - **Per-entity export** — download any entity type as CSV or JSON
 - **Full tenant export** — one-click export of the entire tenant to a ZIP archive
 - **Import with diff review** — upload an export ZIP, compare against the target tenant, review changes before applying
 - **Session management** — save and switch between multiple Twingate tenants
+- **Rate limit controls** — configurable reads/min, writes/min, and retry settings per session
 - **Three themes** — dark, light, and accessible (WCAG AAA)
-- **Zero config scaling** — automatically discovers new entity types as the upstream CLI adds them
+- **Auto-discovery** — automatically discovers new entity types from the upstream CLI's query modules at startup
+
+## Supported Entities
+
+All entities are browsable and exportable. Entities with a Create mutation are also importable.
+
+| Entity | Browse | Import | Notes |
+|---|---|---|---|
+| Remote Networks | Yes | Yes | |
+| Connectors | Yes | Yes | |
+| Groups | Yes | Yes | |
+| Resources | Yes | Yes | Includes typed SSH/K8s/WebApp resources |
+| Service Accounts | Yes | Yes | |
+| Users | Yes | Yes | |
+| Certificate Authorities | Yes | Yes | SSH and X509 CAs |
+| Gateways | Yes | Yes | |
+| Webhooks | Yes | Yes | |
+| DNS Security | Yes | No | Singleton (per-profile view) |
+| Access Requests | Yes | No | Workflow entity |
+| DLP Policies | Yes | No | Read-only API |
+| Devices | Yes | No | Self-registered |
+| Security Policies | Yes | No | Read-only API |
+| Serial Numbers | Yes | No | Managed via device trust |
 
 ## Requirements
 
@@ -51,9 +74,31 @@ pip install -e .
 tgcli-web serve
 ```
 
+## Rate Limiting
+
+Configure via the Settings panel in the web UI, or via the API:
+
+```bash
+# Set reads to 1500/min and writes to 50/min for a session
+curl -X POST http://localhost:8080/api/config \
+  -H "Content-Type: application/json" \
+  -d '{"session":"MySession","reads_per_min":1500,"writes_per_min":50}'
+```
+
+| Setting | Default | Description |
+|---|---|---|
+| `reads_per_min` | 60 | Client-side pacing for browse/export (API read queries) |
+| `writes_per_min` | 20 | Client-side pacing for import (create/update mutations) |
+| `max_retries` | 3 | Retries on HTTP 429 (rate limited) responses |
+| `throttle_wait` | 60 | Default wait (seconds) when API omits `Retry-After` header |
+
+The CLI's built-in 429 retry handles server-side throttling automatically. Client-side pacing prevents hitting the limit in the first place.
+
 ## How it works
 
-This package imports directly from `tgcli`'s Python modules (`TwingateClient`, `SessionManager`, GraphQL queries). It does not shell out to the CLI. When the upstream CLI adds new entity types or queries, this web UI picks them up automatically via the entity registry.
+At startup, `_auto_discover_entities()` scans every `tgcli.queries.*` module for `LIST_*` constants and builds the entity registry automatically. Modules with a `CREATE_*` constant are marked importable. To add a new entity to the web UI, just add a query module to the CLI — no web UI code changes needed.
+
+This package imports directly from `tgcli`'s Python modules (`TwingateClient`, `SessionManager`, GraphQL queries). It does not shell out to the CLI.
 
 ## Architecture
 
