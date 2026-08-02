@@ -1984,7 +1984,8 @@ async function loadEntity(key) {
       } else {
         detail = d.items + ' items loaded';
       }
-      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + detail;
+      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + detail
+        + ' <button class="btn btn-s btn-xs" style="margin-left:8px;height:20px;font-size:9px" onclick="pauseBrowse()">Pause</button>';
       updateBanner(msg);
     } else if (d.type === 'complete') {
       es.close(); S._browseES = null;
