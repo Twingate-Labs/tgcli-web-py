@@ -2062,13 +2062,9 @@ function showBrowseError(msg) {
   document.getElementById('browse-content').style.display = 'none';
   document.getElementById('browse-loading').style.display = 'none';
   document.getElementById('browse-empty').style.display = 'none';
-  document.getElementById('browse-error').style.display = 'none';
-  const banner = document.getElementById('fetch-banner');
-  const bannerText = document.getElementById('fetch-banner-text');
-  banner.style.display = 'flex';
-  banner.style.borderColor = 'var(--err)';
-  banner.style.background = 'var(--err-bg)';
-  bannerText.innerHTML = '<span style="color:var(--err)">' + esc(msg) + '</span> <button class="btn btn-s btn-xs" style="margin-left:8px" onclick="retryBrowse()">Retry</button>';
+  document.getElementById('browse-error-msg').textContent = msg;
+  document.getElementById('browse-error').style.display = 'block';
+  toast(msg);
 }
 
 function retryBrowse() {
