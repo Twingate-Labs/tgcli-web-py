@@ -506,18 +506,22 @@ async def _browse_stream(
                     "total": total_count, "has_more": total_count > len(all_nodes),
                     "cursor": start_offset})
 
-        # Phase 2: calculate remaining offsets and fetch concurrently
-        start_num = int(start_offset) if start_offset.isdigit() else 0
-        remaining_offsets = [str(i) for i in range(start_num + page_size, total_count, page_size)]
+        # Phase 2: calculate remaining cursors and fetch concurrently
+        # Cursors are base64("arrayconnection:N") where N is the last item index
+        import base64 as _b64
+        def _make_cursor(last_index: int) -> str:
+            return _b64.b64encode(f"arrayconnection:{last_index}".encode()).decode()
 
-        if remaining_offsets:
+        remaining_cursors = [_make_cursor(i) for i in range(page_size - 1, total_count, page_size)]
+
+        if remaining_cursors:
             budget = reads_per_min - 1
             batch_num = 1
 
-            while remaining_offsets:
-                batch_size = min(len(remaining_offsets), max_concurrent, max(1, budget))
-                batch = remaining_offsets[:batch_size]
-                remaining_offsets = remaining_offsets[batch_size:]
+            while remaining_cursors:
+                batch_size = min(len(remaining_cursors), max_concurrent, max(1, budget))
+                batch = remaining_cursors[:batch_size]
+                remaining_cursors = remaining_cursors[batch_size:]
 
                 t0 = _time.time()
                 results = await asyncio.gather(*[_fetch_page(off) for off in batch])
@@ -533,16 +537,16 @@ async def _browse_stream(
                 batch_num += 1
                 yield _sse({"type": "progress", "page": batch_num,
                             "items": len(all_nodes), "total": total_count,
-                            "has_more": len(remaining_offsets) > 0,
+                            "has_more": len(remaining_cursors) > 0,
                             "cursor": batch[-1], "batch_size": len(batch),
                             "elapsed": round(_time.time() - t0, 2)})
 
                 if throttled:
                     yield _sse({"type": "throttled", "retry_after": 30,
-                                "items": len(all_nodes), "remaining": len(remaining_offsets)})
+                                "items": len(all_nodes), "remaining": len(remaining_cursors)})
 
                 budget -= batch_size
-                if budget <= 0 and remaining_offsets:
+                if budget <= 0 and remaining_cursors:
                     yield _sse({"type": "pacing", "wait": 60, "rate": reads_per_min,
                                 "reason": "rate limit budget exhausted, waiting 60s"})
                     await asyncio.sleep(60)
