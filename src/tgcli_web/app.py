@@ -1885,7 +1885,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 <script>
 /* ── State ─────────────────────────────────────────────────── */
 const S = {
-  session: null, tenant: null, connected: false,
+  session: null, tenant: null, hostname: 'twingate.com', connected: false,
   caps: null, expId: null, impFid: null, impManifest: null, impDiff: null,
   browseEntity: null, browseData: null, browseCache: {}, browseRaw: {},
   heartbeatId: null, sortCol: null, sortAsc: true, readOnly: false, browsePage: 0, pageSize: 50, activeFetches: 0,
@@ -1979,7 +1979,7 @@ function connFromDropdown() {
   const sel = document.getElementById('sess-sel');
   if (!sel.value) return;
   const opt = sel.selectedOptions[0];
-  connSession(sel.value, opt.dataset.tenant);
+  connSession(sel.value, opt.dataset.tenant, opt.dataset.hostname);
 }
 
 function delFromDropdown() {
@@ -1988,7 +1988,7 @@ function delFromDropdown() {
   delSession(sel.value);
 }
 
-async function connSession(name, tenant) {
+async function connSession(name, tenant, hostname) {
   const pill = document.querySelector('.sess-pill[data-name="' + CSS.escape(name) + '"]');
   const container = document.getElementById('sess-pills');
   if (pill) pill.classList.add('loading');
@@ -1997,7 +1997,7 @@ async function connSession(name, tenant) {
     const r = await fetch('/api/test-session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session: name }) });
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Session invalid'); return; }
-    S.session = name; S.tenant = tenant;
+    S.session = name; S.tenant = tenant; S.hostname = hostname || 'twingate.com';
     setConnected(true);
   } catch (e) { toast('Connection test failed'); }
   finally { if (pill) pill.classList.remove('loading'); if (container) container.classList.remove('disabled'); }
@@ -2015,7 +2015,7 @@ async function connDirect() {
     const r = await fetch('/api/sessions/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: n, tenant: t, token: k, hostname: h }) });
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Connection failed'); return; }
-    S.session = d.name; S.tenant = d.tenant;
+    S.session = d.name; S.tenant = d.tenant; S.hostname = d.hostname || h;
     await loadSessions();
     document.getElementById('inp-name').value = '';
     document.getElementById('inp-tenant').value = '';
@@ -2042,7 +2042,7 @@ async function delSession(name) {
 function setConnected(c) {
   S.connected = c;
   document.getElementById('hdr-status').style.display = c ? 'flex' : 'none';
-  document.getElementById('tenant-lbl').textContent = c ? (S.session + ' • ' + S.tenant + '.twingate.com') : '';
+  document.getElementById('tenant-lbl').textContent = c ? (S.session + ' • ' + S.tenant + '.' + S.hostname) : '';
   document.getElementById('conn-panel').style.display = c ? 'none' : 'block';
   document.getElementById('main-content').style.display = c ? 'block' : 'none';
   document.getElementById('global-search').style.display = c ? 'block' : 'none';
@@ -2063,7 +2063,7 @@ function setConnected(c) {
 }
 
 function disconnect() {
-  S.session = null; S.tenant = null; S.browseEntity = null; S.browseData = null; S.browseCache = {};
+  S.session = null; S.tenant = null; S.hostname = 'twingate.com'; S.browseEntity = null; S.browseData = null; S.browseCache = {};
   document.getElementById('entity-picker').innerHTML = '';
   setConnected(false);
 }
