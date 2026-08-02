@@ -370,10 +370,25 @@ async def _browse_stream(entity: EntityDef, session: str) -> AsyncGenerator[str,
     cursor = "0"
     has_next = True
     page_num = 0
-    yield _sse({"type": "start", "entity": entity.key, "label": entity.label})
+
+    cfg = _request_config.get(session, {})
+    reads_per_min = cfg.get("reads_per_min", 60)
+    delay = 60.0 / reads_per_min if reads_per_min > 0 else 0
+
+    total_count = None
+    try:
+        count_q = f'{{ {entity.data_key}(first: 1) {{ totalCount }} }}'
+        count_result = await asyncio.to_thread(client.execute, count_q, None)
+        total_count = count_result.get("data", {}).get(entity.data_key, {}).get("totalCount")
+    except Exception:
+        pass
+
+    yield _sse({"type": "start", "entity": entity.key, "label": entity.label, "total": total_count})
     try:
         while has_next:
             page_num += 1
+            if page_num > 1 and delay > 0:
+                await asyncio.sleep(delay)
             result = await asyncio.to_thread(
                 client.execute, entity.query, {"cursor": cursor})
             page_data = result["data"][entity.data_key]
@@ -385,7 +400,7 @@ async def _browse_stream(entity: EntityDef, session: str) -> AsyncGenerator[str,
             if has_next:
                 cursor = page_info["endCursor"]
             yield _sse({"type": "progress", "page": page_num, "items": len(all_nodes),
-                        "has_more": has_next})
+                        "total": total_count, "has_more": has_next})
     except Exception as exc:
         yield _sse({"type": "error", "message": str(exc)})
         return
@@ -1886,22 +1901,20 @@ async function loadEntity(key) {
 
   const cacheTTL = getCacheTTL();
   const rateLimit = parseInt(localStorage.getItem('tg-cache-ttl-reads')) || 60;
+  let apiTotal = null;
   const es = new EventSource('/api/browse/' + key + '/stream?session=' + encodeURIComponent(S.session));
   es.onmessage = e => {
     const d = JSON.parse(e.data);
+    if (d.type === 'start' && d.total) { apiTotal = d.total; }
     if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
-      let estTotal = 0;
-      const pillBadge = document.querySelector('.entity-pill[data-key="' + key + '"] .badge');
-      if (pillBadge) estTotal = parseInt(pillBadge.textContent) || 0;
-      if (!estTotal) { const c = cacheGet(key); if (c?.count) estTotal = c.count; }
-      if (!estTotal) { const h = cacheGet('_health'); const hk = ENTITY_TO_HEALTH[key]; if (h && hk && h[hk]?.total) estTotal = h[hk].total; }
+      const total = d.total || apiTotal || 0;
       let detail;
-      if (estTotal > 0) {
-        const pct = Math.round(d.items / estTotal * 100);
-        detail = d.items + ' of ~' + estTotal + ' items (' + pct + '%)';
+      if (total > 0) {
+        const pct = Math.round(d.items / total * 100);
+        detail = d.items + ' of ' + total + ' items (' + pct + '%)';
       } else {
-        detail = d.items + ' items loaded (~' + (d.page * 50) + '+ expected at 50/page)';
+        detail = d.items + ' items loaded';
       }
       const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + detail;
       updateBanner(msg);
@@ -2269,14 +2282,23 @@ function loadHealthFromCache() {
     return;
   }
   const built = buildHealthFromBrowseCache();
-  if (built) {
+  if (built && Object.values(built).some(v => v.total > 0)) {
     renderHealth(built);
     updatePillsFromHealth(built);
     return;
   }
-  document.getElementById('health-grid').innerHTML =
-    '<div style="text-align:center;padding:var(--sp-4);color:var(--dim);font-size:var(--fs-sm)">'
-    + 'Click entity pills below to browse data, or <button class="btn btn-s btn-xs" onclick="loadHealthDashboard()" style="margin-left:4px">Load All Counts</button></div>';
+  renderHealthEmpty();
+}
+
+function renderHealthEmpty() {
+  function row(label) { return '<div class="health-row"><span class="hr-label">' + label + '</span><span class="hr-stats"><span class="hr-dim">&mdash;</span></span></div>'; }
+  const g = document.getElementById('health-grid');
+  g.innerHTML =
+    '<div class="health-card"><div class="health-cat">Network</div>' + row('Networks') + row('Connectors') + row('Resources') + '</div>'
+    + '<div class="health-card"><div class="health-cat">Team</div>' + row('Users') + row('Groups') + row('Svc Accounts') + '</div>'
+    + '<div class="health-card"><div class="health-cat">Devices</div>' + row('Devices') + row('Serials') + '</div>'
+    + '<div class="health-card"><div class="health-cat">Policies</div>' + row('Security Policies')
+    + '<div style="margin-top:var(--sp-3)"><button class="btn btn-s btn-xs" onclick="loadHealthDashboard()">Fetch All Counts</button></div></div>';
   document.getElementById('health-panel').style.display = 'block';
 }
 
@@ -2302,8 +2324,7 @@ async function loadHealthDashboard() {
     toast('Overview built from cached data', 'success');
     return;
   }
-  document.getElementById('health-grid').innerHTML =
-    ('<div class="health-card"><div class="skeleton skel-block" style="height:60px"></div></div>').repeat(4);
+  renderHealthEmpty();
   document.getElementById('health-panel').style.display = 'block';
   showBanner('Loading tenant overview...');
   const hStart = Date.now();
