@@ -25,7 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 
 from tgcli import VERSION
 from tgcli.client.client import TwingateClient
-from tgcli.client.exceptions import TwingateAPIError, TwingateAuthError
+from tgcli.client.exceptions import TwingateAPIError, TwingateAuthError, TwingateThrottleError
 from tgcli.client.session import SessionManager
 from tgcli.queries import accounts as acc_q
 from tgcli.queries import connectors as conn_q
@@ -355,42 +355,75 @@ async def browse_entity(entity_key: str, session: str = Query(...)):
 
 
 @app.get("/api/browse/{entity_key}/stream")
-async def browse_entity_stream(entity_key: str, session: str = Query(...)):
+async def browse_entity_stream(
+    entity_key: str, session: str = Query(...),
+    resume_cursor: str = Query(""), resume_page: int = Query(0),
+    resume_items: int = Query(0), total: int = Query(0),
+):
     entity = ENTITY_MAP.get(entity_key)
     if not entity or not entity.paginated:
         return JSONResponse({"error": f"Not streamable: {entity_key}"}, status_code=400)
     return StreamingResponse(
-        _browse_stream(entity, session), media_type="text/event-stream",
+        _browse_stream(entity, session, resume_cursor, resume_page, resume_items, total),
+        media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-async def _browse_stream(entity: EntityDef, session: str) -> AsyncGenerator[str, None]:
+async def _browse_stream(
+    entity: EntityDef, session: str,
+    resume_cursor: str = "", resume_page: int = 0,
+    resume_items: int = 0, known_total: int = 0,
+) -> AsyncGenerator[str, None]:
     client = _make_client(session)
     all_nodes: list[dict] = []
-    cursor = "0"
+    cursor = resume_cursor or "0"
     has_next = True
-    page_num = 0
+    page_num = resume_page
+    total_items_prior = resume_items
 
     cfg = _request_config.get(session, {})
     reads_per_min = cfg.get("reads_per_min", 60)
     delay = 60.0 / reads_per_min if reads_per_min > 0 else 0
+    max_retries = cfg.get("max_retries", 3)
 
-    total_count = None
-    try:
-        count_q = f'{{ {entity.data_key}(first: 1) {{ totalCount }} }}'
-        count_result = await asyncio.to_thread(client.execute, count_q, None)
-        total_count = count_result.get("data", {}).get(entity.data_key, {}).get("totalCount")
-    except Exception:
-        pass
+    total_count = known_total or None
+    if not total_count and not resume_cursor:
+        try:
+            count_q = f'{{ {entity.data_key}(first: 1) {{ totalCount }} }}'
+            count_result = await asyncio.to_thread(client.execute, count_q, None)
+            total_count = count_result.get("data", {}).get(entity.data_key, {}).get("totalCount")
+        except Exception:
+            pass
 
     yield _sse({"type": "start", "entity": entity.key, "label": entity.label, "total": total_count})
     try:
         while has_next:
             page_num += 1
-            if page_num > 1 and delay > 0:
+            if page_num > (resume_page + 1) and delay > 0:
                 await asyncio.sleep(delay)
-            result = await asyncio.to_thread(
-                client.execute, entity.query, {"cursor": cursor})
+
+            result = None
+            for attempt in range(max_retries + 1):
+                try:
+                    result = await asyncio.to_thread(
+                        client._execute_once, entity.query, {"cursor": cursor})
+                    break
+                except TwingateThrottleError as exc:
+                    if attempt >= max_retries:
+                        yield _sse({"type": "error", "message": f"Rate limit exceeded after {max_retries} retries",
+                                    "cursor": cursor, "page": page_num, "items": len(all_nodes) + total_items_prior})
+                        return
+                    yield _sse({"type": "throttled", "retry_after": exc.retry_after,
+                                "attempt": attempt + 1, "max_attempts": max_retries,
+                                "cursor": cursor, "page": page_num,
+                                "items": len(all_nodes) + total_items_prior})
+                    await asyncio.sleep(exc.retry_after)
+                    yield _sse({"type": "retrying", "attempt": attempt + 1})
+
+            if result is None:
+                yield _sse({"type": "error", "message": "Failed to fetch page"})
+                return
+
             page_data = result["data"][entity.data_key]
             edges = page_data["edges"]
             nodes = [e["node"] for e in edges]
@@ -399,12 +432,17 @@ async def _browse_stream(entity: EntityDef, session: str) -> AsyncGenerator[str,
             has_next = page_info.get("hasNextPage", False)
             if has_next:
                 cursor = page_info["endCursor"]
-            yield _sse({"type": "progress", "page": page_num, "items": len(all_nodes),
-                        "total": total_count, "has_more": has_next})
+            yield _sse({"type": "progress", "page": page_num,
+                        "items": len(all_nodes) + total_items_prior,
+                        "total": total_count, "has_more": has_next,
+                        "cursor": cursor})
     except Exception as exc:
-        yield _sse({"type": "error", "message": str(exc)})
+        yield _sse({"type": "error", "message": str(exc),
+                    "cursor": cursor, "page": page_num,
+                    "items": len(all_nodes) + total_items_prior})
         return
-    rows = [_flatten_node(n) for n in all_nodes]
+    rows_all = all_nodes
+    rows = [_flatten_node(n) for n in rows_all]
     columns = _auto_columns(rows, entity.key)
     yield _sse({"type": "complete", "entity": entity.key, "label": entity.label,
                 "columns": columns, "rows": rows, "count": len(rows)})
@@ -1902,10 +1940,40 @@ async function loadEntity(key) {
   const cacheTTL = getCacheTTL();
   const rateLimit = parseInt(localStorage.getItem('tg-cache-ttl-reads')) || 60;
   let apiTotal = null;
-  const es = new EventSource('/api/browse/' + key + '/stream?session=' + encodeURIComponent(S.session));
+  let lastCursor = '', lastPage = 0, lastItems = 0;
+  S._browseES = null;
+  function startStream(resumeCursor, resumePage, resumeItems) {
+    let url = '/api/browse/' + key + '/stream?session=' + encodeURIComponent(S.session);
+    if (resumeCursor) url += '&resume_cursor=' + encodeURIComponent(resumeCursor) + '&resume_page=' + resumePage + '&resume_items=' + resumeItems;
+    if (apiTotal) url += '&total=' + apiTotal;
+    const es = new EventSource(url);
+    S._browseES = es;
   es.onmessage = e => {
     const d = JSON.parse(e.data);
     if (d.type === 'start' && d.total) { apiTotal = d.total; }
+    if (d.cursor) { lastCursor = d.cursor; lastPage = d.page || lastPage; lastItems = d.items || lastItems; }
+    if (d.type === 'throttled') {
+      const wait = d.retry_after || 60;
+      let remaining = wait;
+      const banner = document.getElementById('fetch-banner');
+      banner.style.borderColor = 'var(--warn)'; banner.style.background = 'var(--warn-bg)';
+      const timer = setInterval(() => {
+        remaining--;
+        updateBanner('<span style="color:var(--warn)">Rate limited — retrying in ' + remaining + 's (attempt ' + d.attempt + '/' + d.max_attempts + '). '
+          + '<button class="btn btn-s btn-xs" style="margin-left:6px" onclick="pauseBrowse()">Pause</button> '
+          + '<span style="font-size:10px">Adjust reads/min in Settings to match your API limit.</span></span>');
+        if (remaining <= 0) clearInterval(timer);
+      }, 1000);
+      updateBanner('<span style="color:var(--warn)">Rate limited — retrying in ' + wait + 's (attempt ' + d.attempt + '/' + d.max_attempts + '). '
+        + '<button class="btn btn-s btn-xs" style="margin-left:6px" onclick="pauseBrowse()">Pause</button> '
+        + '<span style="font-size:10px">Adjust reads/min in Settings to match your API limit.</span></span>');
+      return;
+    }
+    if (d.type === 'retrying') {
+      const banner = document.getElementById('fetch-banner');
+      banner.style.borderColor = ''; banner.style.background = '';
+      return;
+    }
     if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
       const total = d.total || apiTotal || 0;
@@ -1919,19 +1987,48 @@ async function loadEntity(key) {
       const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + detail;
       updateBanner(msg);
     } else if (d.type === 'complete') {
-      es.close();
+      es.close(); S._browseES = null;
       document.getElementById('browse-loading').style.display = 'none';
+      const bEl = document.getElementById('fetch-banner');
+      bEl.style.borderColor = ''; bEl.style.background = '';
       hideBanner();
       S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
       cacheSet(key, d); showBrowseTable(d); pushUrl();
     } else if (d.type === 'error') {
-      es.close();
+      es.close(); S._browseES = null;
       document.getElementById('browse-loading').style.display = 'none';
+      const bEl2 = document.getElementById('fetch-banner');
+      bEl2.style.borderColor = ''; bEl2.style.background = '';
       hideBanner();
       showBrowseError(d.message);
     }
   };
-  es.onerror = () => { es.close(); document.getElementById('browse-loading').style.display = 'none'; hideBanner(); showBrowseError('Connection lost during fetch'); };
+  es.onerror = () => { es.close(); S._browseES = null; document.getElementById('browse-loading').style.display = 'none'; hideBanner(); showBrowseError('Connection lost during fetch'); };
+  }
+  startStream('', 0, 0);
+}
+
+function pauseBrowse() {
+  if (S._browseES) { S._browseES.close(); S._browseES = null; }
+  const banner = document.getElementById('fetch-banner');
+  banner.style.borderColor = 'var(--warn)'; banner.style.background = 'var(--warn-bg)';
+  updateBanner('<span style="color:var(--warn)">Paused. '
+    + '<button class="btn btn-s btn-xs" style="margin-left:6px" onclick="resumeBrowse()">Resume</button> '
+    + '<button class="btn btn-s btn-xs" style="margin-left:4px" onclick="openSettings()">Settings</button></span>');
+}
+
+function resumeBrowse() {
+  if (!S.browseEntity) return;
+  const banner = document.getElementById('fetch-banner');
+  banner.style.borderColor = ''; banner.style.background = '';
+  document.getElementById('browse-loading').style.display = 'block';
+  showBanner('Resuming...');
+  // The startStream function is scoped inside loadEntity — we need to re-call loadEntity
+  // but with resume params. Simplest: clear cache and re-fetch (loses progress)
+  // Better: store startStream ref. For now, just re-fetch from scratch.
+  delete S.browseCache[S.browseEntity];
+  cacheClear(S.browseEntity);
+  loadEntity(S.browseEntity);
 }
 
 function cleanError(msg) {
