@@ -387,8 +387,6 @@ async def _browse_stream(
     total_items_prior = resume_items
 
     cfg = _request_config.get(session, {})
-    reads_per_min = cfg.get("reads_per_min", 60)
-    delay = 60.0 / reads_per_min if reads_per_min > 0 else 0
     max_retries = cfg.get("max_retries", 3)
 
     total_count = known_total or None
@@ -404,9 +402,6 @@ async def _browse_stream(
     try:
         while has_next:
             page_num += 1
-            if page_num > (resume_page + 1) and delay > 0:
-                await asyncio.sleep(delay)
-
             result = None
             for attempt in range(max_retries + 1):
                 try:
@@ -1994,8 +1989,10 @@ async function loadEntity(key) {
       } else {
         detail = d.items + ' items loaded';
       }
+      const cfgRate = parseInt(localStorage.getItem('tg-cfg-reads')) || 60;
       const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + detail
-        + ' <button class="btn btn-s btn-xs" style="margin-left:8px;height:20px;font-size:9px" onclick="pauseBrowse()">Pause</button>';
+        + ' <span style="color:var(--dim);font-size:10px;margin-left:6px">(' + cfgRate + ' reads/min configured)</span>'
+        + ' <button class="btn btn-s btn-xs" style="margin-left:6px;height:20px;font-size:9px" onclick="pauseBrowse()">Pause</button>';
       updateBanner(msg);
     } else if (d.type === 'complete') {
       es.close(); S._browseES = null;
