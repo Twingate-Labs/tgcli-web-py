@@ -779,6 +779,14 @@ async def health_dashboard(session: str = Query(...)):
         by_status[st] = by_status.get(st, 0) + 1
     r["access_requests"] = {"total": len(access_reqs), **by_status}
 
+    # Internet Security: DNS filtering profiles
+    try:
+        dns_result = await asyncio.to_thread(client.execute, dns_q.LIST_DNS_PROFILES)
+        dns_profiles = dns_result.get("data", {}).get("dnsFilteringProfiles", [])
+    except Exception:
+        dns_profiles = []
+    r["dns_profiles"] = {"total": len(dns_profiles)}
+
     return r
 
 
@@ -2034,7 +2042,7 @@ async function delSession(name) {
 function setConnected(c) {
   S.connected = c;
   document.getElementById('hdr-status').style.display = c ? 'flex' : 'none';
-  document.getElementById('tenant-lbl').textContent = c ? S.tenant : '';
+  document.getElementById('tenant-lbl').textContent = c ? (S.session + ' • ' + S.tenant + '.twingate.com') : '';
   document.getElementById('conn-panel').style.display = c ? 'none' : 'block';
   document.getElementById('main-content').style.display = c ? 'block' : 'none';
   document.getElementById('global-search').style.display = c ? 'block' : 'none';
@@ -2477,7 +2485,7 @@ const HEALTH_TO_ENTITY = {
   users: 'users', groups: 'groups', service_accounts: 'accounts',
   devices: 'devices', serial_numbers: 'serial_numbers', security_policies: 'policies',
   certificate_authorities: 'cas', gateways: 'gateways', access_requests: 'access_requests',
-  webhooks: 'webhooks'
+  webhooks: 'webhooks', dns_profiles: 'dns_security'
 };
 const ENTITY_TO_HEALTH = Object.fromEntries(Object.entries(HEALTH_TO_ENTITY).map(([k,v]) => [v,k]));
 
@@ -2649,6 +2657,9 @@ function renderHealthEmpty() {
     + '</div>'
     + '<div class="health-card"><div class="health-cat">Access</div>'
     + '<div class="health-row"><span class="hr-label">Access Requests</span><span class="hr-stats">' + v('access_requests', ['PENDING', 'APPROVED', 'DENIED']) + '</span></div>'
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Internet Security</div>'
+    + '<div class="health-row"><span class="hr-label">DNS Profiles</span><span class="hr-stats">' + v('dns_profiles', []) + '</span></div>'
     + '<div style="margin-top:var(--sp-3)"><button class="btn btn-p btn-xs" onclick="loadHealthDashboard()">Fetch Full Details</button></div></div>';
   document.getElementById('health-panel').style.display = 'block';
 }
@@ -2751,6 +2762,9 @@ function renderHealth(d) {
       + (d.access_requests?.PENDING ? ', ' + s(d.access_requests.PENDING, 'bad') + ' pending' : '')
       + (d.access_requests?.APPROVED ? ', ' + s(d.access_requests.APPROVED, 'good') + ' approved' : '')
       + (d.access_requests?.DENIED ? ', ' + s(d.access_requests.DENIED, 'dim') + ' denied' : ''))
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Internet Security</div>'
+    + row('DNS Profiles', s(d.dns_profiles?.total||0, 'dim') + ' total')
     + '</div>';
   document.getElementById('health-panel').style.display = 'block';
 }
