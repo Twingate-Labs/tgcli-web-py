@@ -359,10 +359,15 @@ async def browse_entity_stream(
     entity_key: str, session: str = Query(...),
     resume_cursor: str = Query(""), resume_page: int = Query(0),
     resume_items: int = Query(0), total: int = Query(0),
+    reads_per_min: int = Query(0), max_retries: int = Query(0),
 ):
     entity = ENTITY_MAP.get(entity_key)
     if not entity or not entity.paginated:
         return JSONResponse({"error": f"Not streamable: {entity_key}"}, status_code=400)
+    if reads_per_min > 0:
+        _request_config.setdefault(session, {})["reads_per_min"] = reads_per_min
+    if max_retries > 0:
+        _request_config.setdefault(session, {})["max_retries"] = max_retries
     return StreamingResponse(
         _browse_stream(entity, session, resume_cursor, resume_page, resume_items, total),
         media_type="text/event-stream",
@@ -1946,6 +1951,11 @@ async function loadEntity(key) {
     let url = '/api/browse/' + key + '/stream?session=' + encodeURIComponent(S.session);
     if (resumeCursor) url += '&resume_cursor=' + encodeURIComponent(resumeCursor) + '&resume_page=' + resumePage + '&resume_items=' + resumeItems;
     if (apiTotal) url += '&total=' + apiTotal;
+    // Pass rate config from settings so server uses current values (survives restarts)
+    const cfgReads = parseInt(localStorage.getItem('tg-cfg-reads')) || 0;
+    const cfgRetries = parseInt(localStorage.getItem('tg-cfg-retries')) || 0;
+    if (cfgReads > 0) url += '&reads_per_min=' + cfgReads;
+    if (cfgRetries > 0) url += '&max_retries=' + cfgRetries;
     const es = new EventSource(url);
     S._browseES = es;
   es.onmessage = e => {
@@ -2700,6 +2710,8 @@ function saveSettings() {
   };
   fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
   localStorage.setItem('tg-cache-ttl', parseInt(document.getElementById('cfg-cache').value) || 30);
+  localStorage.setItem('tg-cfg-reads', cfg.reads_per_min);
+  localStorage.setItem('tg-cfg-retries', cfg.max_retries);
   S.readOnly = document.getElementById('cfg-readonly').checked;
   localStorage.setItem('tg-readonly', S.readOnly);
   applyReadOnly();
