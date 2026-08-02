@@ -386,8 +386,12 @@ async def _browse_stream(
     page_num = resume_page
     total_items_prior = resume_items
 
+    import time as _time
     cfg = _request_config.get(session, {})
     max_retries = cfg.get("max_retries", 3)
+    reads_per_min = cfg.get("reads_per_min", 60)
+    min_interval = 60.0 / reads_per_min if reads_per_min > 0 else 1.0
+    last_request_time = 0.0
 
     total_count = known_total or None
     if not total_count and not resume_cursor:
@@ -402,6 +406,15 @@ async def _browse_stream(
     try:
         while has_next:
             page_num += 1
+            # Rate ceiling: wait if sending faster than configured limit
+            now = _time.time()
+            elapsed_since_last = now - last_request_time
+            if last_request_time > 0 and elapsed_since_last < min_interval:
+                wait = min_interval - elapsed_since_last
+                yield _sse({"type": "pacing", "wait": round(wait, 1), "rate": reads_per_min})
+                await asyncio.sleep(wait)
+            last_request_time = _time.time()
+
             result = None
             for attempt in range(max_retries + 1):
                 try:
@@ -1977,6 +1990,10 @@ async function loadEntity(key) {
     if (d.type === 'retrying') {
       const banner = document.getElementById('fetch-banner');
       banner.style.borderColor = ''; banner.style.background = '';
+      return;
+    }
+    if (d.type === 'pacing' && d.wait > 0.5) {
+      updateBanner('<span style="color:var(--dim)">Pacing: waiting ' + d.wait.toFixed(1) + 's to stay within ' + d.rate + ' reads/min</span>');
       return;
     }
     if (d.type === 'progress') {
