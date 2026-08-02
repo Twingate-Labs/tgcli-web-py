@@ -2288,17 +2288,32 @@ function loadHealthFromCache() {
 
 function renderHealthEmpty() {
   const built = buildHealthFromBrowseCache();
-  function row(label, hKey) {
-    const val = built?.[hKey]?.total;
-    const txt = val > 0 ? '<span class="hr-dim">' + val + ' total</span>' : '<span class="hr-dim">&mdash;</span>';
-    return '<div class="health-row"><span class="hr-label">' + label + '</span><span class="hr-stats">' + txt + '</span></div>';
+  function s(val, cls) { return '<span class="hr-' + cls + '">' + val + '</span>'; }
+  function v(hKey, fields) {
+    const d = built?.[hKey];
+    if (!d || !d.total) return '<span class="hr-dim">&mdash;</span>';
+    let parts = [s(d.total, 'dim') + ' total'];
+    fields.forEach(f => { parts.push(s('—', 'dim') + ' ' + f); });
+    return parts.join(', ');
   }
   const g = document.getElementById('health-grid');
   g.innerHTML =
-    '<div class="health-card"><div class="health-cat">Network</div>' + row('Networks', 'networks') + row('Connectors', 'connectors') + row('Resources', 'resources') + '</div>'
-    + '<div class="health-card"><div class="health-cat">Team</div>' + row('Users', 'users') + row('Groups', 'groups') + row('Svc Accounts', 'service_accounts') + '</div>'
-    + '<div class="health-card"><div class="health-cat">Devices</div>' + row('Devices', 'devices') + row('Serials', 'serial_numbers') + '</div>'
-    + '<div class="health-card"><div class="health-cat">Policies</div>' + row('Security Policies', 'security_policies')
+    '<div class="health-card"><div class="health-cat">Network</div>'
+    + '<div class="health-row"><span class="hr-label">Networks</span><span class="hr-stats">' + v('networks', ['online']) + '</span></div>'
+    + '<div class="health-row"><span class="hr-label">Connectors</span><span class="hr-stats">' + v('connectors', ['online']) + '</span></div>'
+    + '<div class="health-row"><span class="hr-label">Resources</span><span class="hr-stats">' + v('resources', ['reachable']) + '</span></div>'
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Team</div>'
+    + '<div class="health-row"><span class="hr-label">Users</span><span class="hr-stats">' + v('users', ['synced', 'manual']) + '</span></div>'
+    + '<div class="health-row"><span class="hr-label">Groups</span><span class="hr-stats">' + v('groups', ['synced', 'manual']) + '</span></div>'
+    + '<div class="health-row"><span class="hr-label">Svc Accounts</span><span class="hr-stats">' + v('service_accounts', ['active']) + '</span></div>'
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Devices</div>'
+    + '<div class="health-row"><span class="hr-label">Devices</span><span class="hr-stats">' + v('devices', []) + '</span></div>'
+    + '<div class="health-row"><span class="hr-label">Serials</span><span class="hr-stats">' + v('serial_numbers', ['matched', 'unmatched']) + '</span></div>'
+    + '</div>'
+    + '<div class="health-card"><div class="health-cat">Policies</div>'
+    + '<div class="health-row"><span class="hr-label">Security Policies</span><span class="hr-stats">' + v('security_policies', []) + '</span></div>'
     + '<div style="margin-top:var(--sp-3)"><button class="btn btn-p btn-xs" onclick="loadHealthDashboard()">Fetch Full Details</button></div></div>';
   document.getElementById('health-panel').style.display = 'block';
 }
