@@ -204,13 +204,11 @@ _uploads: dict[str, dict] = {}
 # ---------------------------------------------------------------------------
 
 def _make_client(session: str) -> TwingateClient:
-    import keyring
-    hostname = keyring.get_password("tgcli", f"{session}:hostname")
-    if hostname and hostname != "twingate.com":
-        client = TwingateClient(session)
+    hostname = SessionManager.get_hostname(session)
+    if hostname != "twingate.com":
+        import keyring
         tenant = keyring.get_password("tgcli", f"{session}:tenant") or ""
-        client._url = f"https://{tenant}.{hostname}/api/graphql/"
-        return client
+        return TwingateClient(session, url=f"https://{tenant}.{hostname}/api/graphql/")
     return TwingateClient(session)
 
 
@@ -224,8 +222,7 @@ def _get_tenant(session: str) -> str:
 
 def _get_hostname(session: str) -> str:
     try:
-        import keyring
-        return keyring.get_password("tgcli", f"{session}:hostname") or "twingate.com"
+        return SessionManager.get_hostname(session)
     except Exception:
         return "twingate.com"
 
@@ -359,16 +356,12 @@ async def create_session(body: dict):
         return JSONResponse({"error": "Session name, tenant, and API key required"}, status_code=400)
     if name in SessionManager.list_sessions():
         return JSONResponse({"error": f"Session '{name}' already exists"}, status_code=400)
-    client = TwingateClient("")
-    client._token = token
-    client._url = f"https://{tenant}.{hostname}/api/graphql/"
+    client = TwingateClient("", token=token, url=f"https://{tenant}.{hostname}/api/graphql/")
     try:
         await asyncio.to_thread(client.execute, pol_q.LIST_POLICIES, {"cursor": "0"})
     except (TwingateAuthError, TwingateAPIError, Exception) as exc:
         return JSONResponse({"error": f"Credentials invalid: {exc}"}, status_code=401)
-    await asyncio.to_thread(SessionManager.store, name, tenant, token, hostname == "stg.opstg.com")
-    import keyring
-    keyring.set_password("tgcli", f"{name}:hostname", hostname)
+    await asyncio.to_thread(SessionManager.store, name, tenant, token, hostname == "stg.opstg.com", hostname)
     return {"ok": True, "name": name, "tenant": tenant, "hostname": hostname}
 
 
@@ -496,7 +489,7 @@ async def _browse_stream(
             for attempt in range(max_retries + 1):
                 try:
                     result = await asyncio.to_thread(
-                        client._execute_once, entity.query, {"cursor": cursor})
+                        client.execute_once, entity.query, {"cursor": cursor})
                     break
                 except TwingateThrottleError as exc:
                     if attempt >= max_retries:
@@ -1068,9 +1061,22 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
         yield _sse({"type": "error", "message": "Upload not found"})
         return
 
+    import time as _time
+
     client = _make_client(session)
     tenant = _get_tenant(session)
     source_tenant = data.get("manifest", {}).get("tenant", "unknown")
+
+    # Write pacing: throttle mutations to stay within configured rate limit
+    writes_per_min = _request_config.get(session, {}).get("writes_per_min", 20)
+    write_min_interval = 60.0 / writes_per_min if writes_per_min > 0 else 3.0
+    _last_write = [0.0]
+
+    async def _pace_write():
+        now = _time.time()
+        if _last_write[0] > 0 and (now - _last_write[0]) < write_min_interval:
+            await asyncio.sleep(write_min_interval - (now - _last_write[0]))
+        _last_write[0] = _time.time()
 
     id_map: dict[str, dict[str, str]] = {
         "remote_networks": {}, "connectors": {}, "groups": {},
@@ -1130,6 +1136,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
             yield _sse({"type": "item", "phase": "remote_networks", "name": name, "index": i+1, "total": len(networks), "status": "skipped", "reason": "Already exists"})
             continue
         try:
+            await _pace_write()
             res = await asyncio.to_thread(client.execute, net_q.CREATE_NETWORK,
                 {"name": name, "location": "OTHER", "isactive": True})
             nid = res["data"]["remoteNetworkCreate"]["entity"]["id"]
@@ -1167,6 +1174,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
             yield _sse({"type": "item", "phase": "connectors", "name": name, "index": i+1, "total": len(connectors), "status": "skipped", "reason": "Network not mapped"})
             continue
         try:
+            await _pace_write()
             res = await asyncio.to_thread(client.execute, conn_q.CREATE_CONNECTOR,
                 {"connName": name, "remoteNetworkID": new_nid,
                  "statNotifications": conn.get("hasStatusNotificationsEnabled", False)})
@@ -1217,6 +1225,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
             yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "skipped", "reason": "Already exists"})
             continue
         try:
+            await _pace_write()
             res = await asyncio.to_thread(client.execute, grp_q.CREATE_GROUP, {"groupName": name})
             cr_result = res["data"]["groupCreate"]
             if cr_result.get("ok"):
@@ -1292,6 +1301,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
                 variables["routingMode"] = r["routingMode"]
 
             try:
+                await _pace_write()
                 res = await asyncio.to_thread(client.execute, res_q.CREATE_RESOURCE, variables)
                 cr_result = res["data"]["resourceCreate"]
                 if cr_result.get("ok"):
@@ -1329,6 +1339,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
                 for e in (acct.get("resources") or {}).get("edges", [])
                 if e["node"]["id"] in id_map["resources"]]
         try:
+            await _pace_write()
             res = await asyncio.to_thread(client.execute, acc_q.CREATE_ACCOUNT,
                 {"name": name, "resourceIds": rids or None})
             cr_result = res["data"]["serviceAccountCreate"]
@@ -1377,6 +1388,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
             yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "skipped", "reason": "Already exists"})
             continue
         try:
+            await _pace_write()
             res = await asyncio.to_thread(client.execute, usr_q.CREATE_USER, {
                 "email": email, "firstname": user.get("firstName", ""),
                 "lastname": user.get("lastName", ""),
@@ -1412,6 +1424,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
         for start in range(0, len(uids), 200):
             batch = uids[start:start + 200]
             try:
+                await _pace_write()
                 await asyncio.to_thread(client.execute, grp_q.ADD_USERS_TO_GROUP,
                     {"groupID": new_gid, "userIDS": batch})
                 binds += len(batch)
