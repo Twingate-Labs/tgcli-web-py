@@ -2390,7 +2390,11 @@ function renderHealthEmpty() {
     const d = built?.[hKey];
     if (!d || !d.total) return '<span class="hr-dim">&mdash;</span>';
     let parts = [s(d.total, 'dim') + ' total'];
-    fields.forEach(f => { parts.push(s('—', 'dim') + ' ' + f); });
+    fields.forEach(f => {
+      const val = d[f];
+      if (val !== undefined && val !== null) { parts.push(s(val, val > 0 ? 'good' : 'dim') + ' ' + f); }
+      else { parts.push(s('—', 'dim') + ' ' + f); }
+    });
     return parts.join(', ');
   }
   const g = document.getElementById('health-grid');
@@ -2423,8 +2427,20 @@ function buildHealthFromBrowseCache() {
   let found = 0;
   for (const [eKey, hKey] of Object.entries(map)) {
     const c = S.browseCache[eKey] || cacheGet(eKey);
-    if (c?.count !== undefined) { d[hKey] = { total: c.count }; found++; }
-    else { d[hKey] = { total: 0 }; }
+    if (c?.rows && c.count !== undefined) {
+      const stats = { total: c.count };
+      if (eKey === 'groups') {
+        stats.synced = c.rows.filter(r => r.type === 'SYNCED').length;
+        stats.manual = c.rows.filter(r => r.type === 'MANUAL').length;
+      } else if (eKey === 'users') {
+        stats.synced = 0; stats.manual = c.count;
+      } else if (eKey === 'connectors') {
+        stats.online = c.rows.filter(r => r.state === 'ALIVE').length;
+      }
+      d[hKey] = stats; found++;
+    } else if (c?.count !== undefined) {
+      d[hKey] = { total: c.count }; found++;
+    } else { d[hKey] = { total: 0 }; }
   }
   return found > 0 ? d : null;
 }
