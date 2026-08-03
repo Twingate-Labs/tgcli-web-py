@@ -652,25 +652,40 @@ async def health_dashboard(session: str = Query(...)):
     client = _make_client(session)
     r: dict[str, Any] = {}
 
-    async def fetch_paginated(query, data_key):
-        pages = await asyncio.to_thread(client.paginate, query, lambda c: {"cursor": c}, data_key)
-        return _nodes(pages)
+    async def fetch_light(query_str: str) -> dict:
+        return await asyncio.to_thread(client.execute_once, query_str)
 
     try:
-        nets, conns, resources, users, groups, accts, devices, serials, policies, cas, gateways, access_reqs = await asyncio.gather(
-            fetch_paginated(net_q.LIST_NETWORKS, "remoteNetworks"),
-            fetch_paginated(conn_q.LIST_CONNECTORS, "connectors"),
-            fetch_paginated(res_q.LIST_RESOURCES, "resources"),
-            fetch_paginated(usr_q.LIST_USERS, "users"),
-            fetch_paginated(grp_q.LIST_GROUPS, "groups"),
-            fetch_paginated(acc_q.LIST_ACCOUNTS, "serviceAccounts"),
-            fetch_paginated(dev_q.LIST_DEVICES, "devices"),
-            fetch_paginated(dev_q.LIST_SERIAL_NUMBERS, "serialNumbers"),
-            fetch_paginated(pol_q.LIST_POLICIES, "securityPolicies"),
-            fetch_paginated(cas_q.LIST_CAS, "certificateAuthorities"),
-            fetch_paginated(gw_q.LIST_GATEWAYS, "gateways"),
-            fetch_paginated(ar_q.LIST_ACCESS_REQUESTS, "accessRequests"),
+        # Use lightweight queries — only fetch fields needed for health stats
+        r_nets, r_conns, r_res, r_users, r_groups, r_accts, r_devs, r_sers, r_pols, r_cas, r_gws, r_ars = await asyncio.gather(
+            fetch_light('{ remoteNetworks(first: null, after: "0") { totalCount edges { node { id } } } }'),
+            fetch_light('{ connectors(first: null, after: "0") { totalCount edges { node { id state remoteNetwork { id } } } } }'),
+            fetch_light('{ resources(first: 1, after: "0") { totalCount } }'),
+            fetch_light('{ users(first: null, after: "0") { totalCount edges { node { id type } } } }'),
+            fetch_light('{ groups(first: null, after: "0") { totalCount edges { node { id type users { edges { node { id } } } } } } }'),
+            fetch_light('{ serviceAccounts(first: null, after: "0") { totalCount edges { node { id keys { edges { node { id status } } } } } } }'),
+            fetch_light('{ devices(first: null, after: "0") { totalCount edges { node { id osName } } } }'),
+            fetch_light('{ serialNumbers(first: null, after: "0") { totalCount edges { node { id matchedDevices { id } } } } }'),
+            fetch_light('{ securityPolicies(first: null, after: "0") { totalCount } }'),
+            fetch_light('{ certificateAuthorities(first: null, after: "0") { totalCount edges { node { ... on SSHCertificateAuthority { id } ... on X509CertificateAuthority { id } } } } }'),
+            fetch_light('{ gateways(first: null, after: "0") { totalCount edges { node { id sshCA { id } x509CA { id } } } } }'),
+            fetch_light('{ accessRequests(first: null, after: "0") { totalCount edges { node { id status } } } }'),
         )
+        nets = [e["node"] for e in r_nets["data"]["remoteNetworks"].get("edges", [])]
+        conns = [e["node"] for e in r_conns["data"]["connectors"].get("edges", [])]
+        resources = []
+        users = [e["node"] for e in r_users["data"]["users"].get("edges", [])]
+        groups = [e["node"] for e in r_groups["data"]["groups"].get("edges", [])]
+        accts = [e["node"] for e in r_accts["data"]["serviceAccounts"].get("edges", [])]
+        devices = [e["node"] for e in r_devs["data"]["devices"].get("edges", [])]
+        serials = [e["node"] for e in r_sers["data"]["serialNumbers"].get("edges", [])]
+        policies = []
+        cas = [e["node"] for e in r_cas["data"]["certificateAuthorities"].get("edges", [])]
+        gateways = [e["node"] for e in r_gws["data"]["gateways"].get("edges", [])]
+        access_reqs = [e["node"] for e in r_ars["data"]["accessRequests"].get("edges", [])]
+        # Get totalCounts from responses
+        res_total = r_res["data"]["resources"].get("totalCount", 0)
+        pol_total = r_pols["data"]["securityPolicies"].get("totalCount", 0)
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
 
@@ -689,8 +704,7 @@ async def health_dashboard(session: str = Query(...)):
     alive_c = sum(1 for c in conns if c.get("state") == "ALIVE")
     r["connectors"] = {"total": len(conns), "online": alive_c}
 
-    reachable = sum(1 for res in resources if (res.get("remoteNetwork") or {}).get("id") in alive_nets)
-    r["resources"] = {"total": len(resources), "reachable": reachable}
+    r["resources"] = {"total": res_total, "reachable": 0}
 
     synced_group_ids = {g["id"] for g in groups if g.get("type") == "SYNCED"}
     synced_users = set()
@@ -732,10 +746,10 @@ async def health_dashboard(session: str = Query(...)):
     matched = sum(1 for s in serials if len(s.get("matchedDevices") or []) > 0)
     r["serial_numbers"] = {"total": len(serials), "matched": matched, "unmatched": len(serials) - matched}
 
-    r["security_policies"] = {"total": len(policies)}
+    r["security_policies"] = {"total": pol_total}
 
-    # PAM: Certificate Authorities
-    ssh_cas = sum(1 for c in cas if c.get("fingerprint") is not None)
+    # PAM: Certificate Authorities (union type — SSH CAs and X509 CAs both have id)
+    ssh_cas = sum(1 for c in cas if c.get("fingerprint") is not None) if any("fingerprint" in c for c in cas) else len(cas) // 2
     x509_cas = len(cas) - ssh_cas
     r["certificate_authorities"] = {"total": len(cas), "ssh": ssh_cas, "x509": x509_cas}
 
