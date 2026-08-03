@@ -993,6 +993,125 @@ async def set_config(body: dict):
     return {"ok": True, **cfg}
 
 
+@app.get("/api/test-performance")
+async def test_performance(
+    session: str = Query(...),
+    reads_per_min: int = Query(60),
+    max_concurrent: int = Query(10),
+    page_size: int = Query(50),
+):
+    return StreamingResponse(
+        _perf_test_gen(session, reads_per_min, max_concurrent, page_size),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+async def _perf_test_gen(
+    session: str, reads_per_min: int, max_concurrent: int, page_size: int,
+) -> AsyncGenerator[str, None]:
+    import time as _time
+    client = _make_client(session)
+    throttle_count = [0]
+
+    yield _sse({"type": "start", "config": {
+        "reads_per_min": reads_per_min, "max_concurrent": max_concurrent, "page_size": page_size}})
+
+    # Test 1: Single request latency
+    try:
+        t0 = _time.time()
+        await asyncio.to_thread(client.execute_once,
+            '{ securityPolicies(first: 1) { totalCount } }')
+        latency = round((_time.time() - t0) * 1000)
+        yield _sse({"type": "test", "name": "single_request_latency",
+                    "status": "pass", "latency_ms": latency})
+    except Exception as exc:
+        yield _sse({"type": "test", "name": "single_request_latency",
+                    "status": "fail", "error": str(exc)})
+        yield _sse({"type": "complete", "status": "fail", "error": "Cannot reach API"})
+        return
+
+    # Test 2: Sequential throughput (5 requests)
+    try:
+        t0 = _time.time()
+        for _ in range(5):
+            await asyncio.to_thread(client.execute_once,
+                '{ securityPolicies(first: 1) { totalCount } }')
+        seq_time = _time.time() - t0
+        seq_rate = round(5 / seq_time * 60)
+        yield _sse({"type": "test", "name": "sequential_throughput",
+                    "status": "pass", "requests": 5, "time_s": round(seq_time, 2),
+                    "rate_per_min": seq_rate})
+    except Exception as exc:
+        yield _sse({"type": "test", "name": "sequential_throughput",
+                    "status": "fail", "error": str(exc)})
+
+    # Test 3: Find largest entity for parallel test
+    largest_entity = None
+    largest_count = 0
+    for entity in EXPORT_REGISTRY:
+        if not entity.paginated:
+            continue
+        try:
+            r = await asyncio.to_thread(client.execute_once,
+                f'{{ {entity.data_key}(first: 1) {{ totalCount }} }}')
+            count = r.get("data", {}).get(entity.data_key, {}).get("totalCount", 0)
+            if count > largest_count:
+                largest_count = count
+                largest_entity = entity
+        except Exception:
+            continue
+
+    if not largest_entity or largest_count <= page_size:
+        yield _sse({"type": "test", "name": "parallel_fetch",
+                    "status": "skip", "reason": "No multi-page entity found"})
+        yield _sse({"type": "complete", "status": "pass", "latency_ms": latency,
+                    "sequential_rate": seq_rate})
+        return
+
+    yield _sse({"type": "test", "name": "parallel_fetch", "status": "running",
+                "entity": largest_entity.key, "total": largest_count,
+                "pages": (largest_count + page_size - 1) // page_size})
+
+    # Test 4: Parallel fetch using CLI's paginate_parallel
+    def _on_progress(items: int, total: int, batch: int) -> None:
+        pass
+
+    def _on_throttle(failed: int, retry_after: int) -> None:
+        throttle_count[0] += failed
+
+    try:
+        t0 = _time.time()
+        nodes = await asyncio.to_thread(
+            client.paginate_parallel,
+            largest_entity.query, largest_entity.data_key,
+            reads_per_min=reads_per_min,
+            max_concurrent=max_concurrent,
+            page_size=page_size,
+            on_progress=_on_progress,
+            on_throttle=_on_throttle,
+        )
+        par_time = _time.time() - t0
+        pages = (largest_count + page_size - 1) // page_size
+        pages_per_sec = round(pages / par_time, 1) if par_time > 0 else 0
+
+        status = "pass" if throttle_count[0] == 0 else "warn"
+        yield _sse({"type": "test", "name": "parallel_fetch", "status": status,
+                    "entity": largest_entity.key,
+                    "items": len(nodes), "expected": largest_count,
+                    "time_s": round(par_time, 2), "pages": pages,
+                    "pages_per_sec": pages_per_sec,
+                    "throttle_429s": throttle_count[0],
+                    "match": len(nodes) == largest_count})
+    except Exception as exc:
+        yield _sse({"type": "test", "name": "parallel_fetch",
+                    "status": "fail", "error": str(exc)})
+
+    yield _sse({"type": "complete", "status": "pass" if throttle_count[0] == 0 else "warn",
+                "latency_ms": latency, "sequential_rate": seq_rate,
+                "parallel_time_s": round(par_time, 2) if 'par_time' in dir() else None,
+                "throttle_429s": throttle_count[0]})
+
+
 @app.get("/api/import/stream")
 async def import_stream(file_id: str = Query(...), session: str = Query(...)):
     if file_id not in _uploads:
@@ -2873,6 +2992,12 @@ async function openSettings() {
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Safety</div>'
     + '<label style="cursor:pointer;font-size:13px;color:var(--text);display:flex;align-items:center;gap:var(--sp-2)">'
     + '<input type="checkbox" id="cfg-readonly" ' + (S.readOnly?'checked':'') + ' style="accent-color:var(--accent)"> Read-only mode <span style="font-size:11px;color:var(--dim)">(disables Import and session delete)</span></label></div>'
+    + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
+    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Performance Test</div>'
+    + '<div style="font-size:11px;color:var(--dim);margin-bottom:var(--sp-2)">Tests API connectivity, latency, and parallel fetch with the settings above (saves first).</div>'
+    + '<button class="btn btn-p btn-xs" id="perf-test-btn" onclick="runPerfTest()">Run Performance Test</button>'
+    + '<div id="perf-test-results" style="margin-top:var(--sp-2);font-family:var(--mono);font-size:11px"></div>'
+    + '</div>'
     + (S.notifications.length ? '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Recent Errors <button class="btn btn-s btn-xs" onclick="S.notifications=[];updateNotifBadge();openSettings()" style="margin-left:var(--sp-2)">Clear</button></div>'
     + S.notifications.slice(-5).map(n => '<div style="font-family:var(--mono);font-size:11px;padding:var(--sp-1) 0;border-bottom:1px solid rgba(128,128,128,.1)"><span style="color:var(--dim)">' + esc(n.time) + '</span> <span style="color:var(--err)">' + esc(n.msg) + '</span></div>').join('')
@@ -2965,6 +3090,78 @@ async function runUpdate() {
       status.style.color = 'var(--accent)';
     } else { status.textContent = d.error || 'Update failed'; status.style.color = 'var(--err)'; }
   } catch (e) { status.textContent = e.message; status.style.color = 'var(--err)'; }
+}
+
+async function runPerfTest() {
+  const btn = document.getElementById('perf-test-btn');
+  const out = document.getElementById('perf-test-results');
+  btn.disabled = true; btn.textContent = 'Running...';
+  out.innerHTML = '';
+
+  // Save settings first so the test uses current values
+  const cfg = {
+    session: S.session || '',
+    reads_per_min: parseInt(document.getElementById('cfg-reads').value) || 60,
+    writes_per_min: parseInt(document.getElementById('cfg-writes').value) || 20,
+    max_retries: parseInt(document.getElementById('cfg-retries').value) || 3,
+    throttle_wait: parseInt(document.getElementById('cfg-throttle').value) || 60,
+    timeout: parseInt(document.getElementById('cfg-timeout').value) || 30,
+    max_concurrent: parseInt(document.getElementById('cfg-concurrent').value) || 10,
+    page_size: parseInt(document.getElementById('cfg-pagesize').value) || 50
+  };
+  await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
+
+  const url = '/api/test-performance?session=' + encodeURIComponent(S.session)
+    + '&reads_per_min=' + cfg.reads_per_min
+    + '&max_concurrent=' + cfg.max_concurrent
+    + '&page_size=' + cfg.page_size;
+
+  function status(icon, text) { return '<div style="padding:3px 0">' + icon + ' ' + text + '</div>'; }
+
+  const es = new EventSource(url);
+  es.onmessage = function(e) {
+    const d = JSON.parse(e.data);
+    if (d.type === 'start') {
+      out.innerHTML = status('&#9203;', 'Testing with reads=' + d.config.reads_per_min + '/min, concurrent=' + d.config.max_concurrent + ', page_size=' + d.config.page_size);
+    } else if (d.type === 'test') {
+      let icon = d.status === 'pass' ? '<span style="color:var(--accent)">&#10003;</span>'
+        : d.status === 'warn' ? '<span style="color:var(--warn)">&#9888;</span>'
+        : d.status === 'fail' ? '<span style="color:var(--err)">&#10007;</span>'
+        : d.status === 'running' ? '&#9203;'
+        : '<span style="color:var(--dim)">&#8212;</span>';
+      let detail = '';
+      if (d.name === 'single_request_latency') {
+        detail = 'Single request latency: <strong>' + (d.latency_ms || '?') + 'ms</strong>';
+        if (d.error) detail = 'Latency test failed: ' + esc(d.error);
+      } else if (d.name === 'sequential_throughput') {
+        detail = 'Sequential: ' + d.requests + ' requests in ' + d.time_s + 's (<strong>' + d.rate_per_min + ' req/min</strong> max serial)';
+      } else if (d.name === 'parallel_fetch') {
+        if (d.status === 'running') {
+          detail = 'Parallel fetch: ' + d.entity + ' (' + d.total + ' items, ' + d.pages + ' pages)...';
+        } else if (d.status === 'skip') {
+          detail = 'Parallel test skipped: ' + d.reason;
+        } else {
+          detail = 'Parallel fetch: <strong>' + d.items + '/' + d.expected + ' items in ' + d.time_s + 's</strong>'
+            + ' (' + d.pages_per_sec + ' pages/sec)';
+          if (d.throttle_429s > 0) detail += ' <span style="color:var(--warn)">(' + d.throttle_429s + ' 429s)</span>';
+          if (d.match === false) detail += ' <span style="color:var(--err)">(count mismatch!)</span>';
+        }
+      }
+      out.innerHTML += status(icon, detail);
+    } else if (d.type === 'complete') {
+      let summary = d.status === 'pass'
+        ? '<span style="color:var(--accent)">All tests passed</span>'
+        : '<span style="color:var(--warn)">Completed with ' + (d.throttle_429s||0) + ' rate limit(s)</span>';
+      out.innerHTML += '<div style="margin-top:var(--sp-2);padding-top:var(--sp-2);border-top:1px solid var(--border)">' + summary + '</div>';
+      es.close();
+      btn.disabled = false; btn.textContent = 'Run Performance Test';
+    }
+  };
+  es.onerror = function() {
+    out.innerHTML += status('<span style="color:var(--err)">&#10007;</span>', 'Connection lost');
+    es.close();
+    btn.disabled = false; btn.textContent = 'Run Performance Test';
+  };
 }
 
 function saveSettings() {
