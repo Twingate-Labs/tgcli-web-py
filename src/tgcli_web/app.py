@@ -1128,6 +1128,77 @@ async def _perf_test_gen(
                 "throttle_429s": throttle_count[0]})
 
 
+@app.get("/api/fetch-all/stream")
+async def fetch_all_stream(session: str = Query(...), entities: str = Query("")):
+    entity_filter = set(entities.split(",")) if entities else set()
+    return StreamingResponse(
+        _fetch_all_gen(session, entity_filter), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+async def _fetch_all_gen(session: str, entity_filter: set = None) -> AsyncGenerator[str, None]:
+    client = _make_client(session)
+    cfg = _request_config.get(session, {})
+    rpm = cfg.get("reads_per_min", 60)
+    mc = cfg.get("max_concurrent", 10)
+    ps = cfg.get("page_size", 50)
+
+    entities = [e for e in EXPORT_REGISTRY if e.paginated]
+    if entity_filter:
+        entities = [e for e in entities if e.key in entity_filter]
+    yield _sse({"type": "start", "entities": [{"key": e.key, "label": e.label} for e in entities],
+                "total_entities": len(entities)})
+
+    completed = 0
+    for entity in entities:
+        yield _sse({"type": "entity_start", "key": entity.key, "label": entity.label})
+        try:
+            nodes = await asyncio.to_thread(
+                client.paginate_parallel, entity.query, entity.data_key,
+                reads_per_min=rpm, max_concurrent=mc, page_size=ps)
+            rows = [_flatten_node(n) for n in nodes]
+            columns = _auto_columns(rows, entity.key)
+            completed += 1
+            yield _sse({"type": "entity_complete", "key": entity.key, "label": entity.label,
+                        "count": len(rows), "columns": columns, "rows": rows,
+                        "completed": completed, "total_entities": len(entities)})
+        except Exception as exc:
+            completed += 1
+            yield _sse({"type": "entity_error", "key": entity.key, "label": entity.label,
+                        "error": str(exc), "completed": completed, "total_entities": len(entities)})
+
+    # Also fetch singletons
+    singletons = [e for e in EXPORT_REGISTRY if e.singleton]
+    if entity_filter:
+        singletons = [e for e in singletons if e.key in entity_filter]
+    for entity in singletons:
+        if True:
+            yield _sse({"type": "entity_start", "key": entity.key, "label": entity.label})
+            try:
+                if entity.key == "dns_security":
+                    from tgcli.queries import dnssec as dns_q_mod
+                    list_result = await asyncio.to_thread(client.execute, dns_q_mod.LIST_DNS_PROFILES, None)
+                    profiles = list_result.get("data", {}).get("dnsFilteringProfiles", [])
+                    raw = []
+                    for prof in profiles:
+                        detail = await asyncio.to_thread(client.execute, entity.query, {"id": prof["id"]})
+                        node = detail.get("data", {}).get(entity.data_key, {})
+                        if node:
+                            raw.append(node)
+                else:
+                    result = await asyncio.to_thread(client.execute, entity.query, None)
+                    raw = [result.get("data", {}).get(entity.data_key, {})]
+                rows = [{k: v for k, v in r.items() if k not in {"createdAt", "updatedAt", "__typename"}} for r in raw]
+                columns = [{"key": k, "label": _camel_to_title(k)} for k in rows[0]] if rows else []
+                yield _sse({"type": "entity_complete", "key": entity.key, "label": entity.label,
+                            "count": len(rows), "columns": columns, "rows": rows,
+                            "completed": completed + 1, "total_entities": len(entities) + len(singletons)})
+            except Exception as exc:
+                yield _sse({"type": "entity_error", "key": entity.key, "error": str(exc)})
+
+    yield _sse({"type": "all_complete"})
+
+
 @app.get("/api/import/stream")
 async def import_stream(file_id: str = Query(...), session: str = Query(...)):
     if file_id not in _uploads:
@@ -2771,8 +2842,7 @@ function renderHealthEmpty() {
     + '<div class="health-card"><div class="health-cat">Internet Security</div>'
     + '<div class="health-row"><span class="hr-label">DNS Profiles</span><span class="hr-stats">' + v('dns_profiles', []) + '</span></div>'
     + '<div style="margin-top:var(--sp-3)">'
-    + '<button class="btn btn-p btn-xs" onclick="loadHealthDashboard(false)">Fetch Full Details</button> '
-    + '<button class="btn btn-s btn-xs" onclick="loadHealthDashboard(true)">Refresh from API</button>'
+    + '<button class="btn btn-p btn-xs" onclick="fetchAllEntities()">Fetch All Entities</button>'
     + '</div></div>';
   document.getElementById('health-panel').style.display = 'block';
 }
@@ -2880,7 +2950,8 @@ function renderHealth(d) {
     + '</div>'
     + '<div class="health-card"><div class="health-cat">Internet Security</div>'
     + row('DNS Profiles', s(d.dns_profiles?.total||0, 'dim') + ' total')
-    + '</div>';
+    + '</div>'
+    + '<div style="text-align:center;padding:var(--sp-3) 0"><button class="btn btn-s btn-xs" onclick="fetchAllEntities()">Refresh All Entities</button></div>';
   document.getElementById('health-panel').style.display = 'block';
 }
 
@@ -3187,6 +3258,157 @@ async function runPerfTest() {
     out.innerHTML += status('<span style="color:var(--err)">&#10007;</span>', 'Connection lost');
     es.close();
     btn.disabled = false; btn.textContent = 'Run Performance Test';
+  };
+}
+
+function faSelectAll(val) { document.querySelectorAll('.fa-cb').forEach(c => c.checked = val); }
+function faSelectStale() { document.querySelectorAll('.fa-cb').forEach(c => { const r = c.closest('.fetch-all-row'); c.checked = r && r.dataset.stale === 'true'; }); }
+
+function _formatAge(ms) {
+  if (!ms || ms < 0) return '';
+  const secs = Math.floor(ms / 1000);
+  if (secs < 60) return 'just now';
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return mins + ' min ago';
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return hrs + 'hr ago';
+  return Math.floor(hrs / 24) + 'd ago';
+}
+
+function _buildEntityChecklist(title, actionLabel, onAction) {
+  const entities = S.caps?.browsable || [];
+  let h = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--sp-2)">'
+    + '<span style="font-size:11px;color:var(--dim)">Select entities to fetch fresh from API</span>'
+    + '<span style="font-size:11px">'
+    + '<a href="#" onclick="faSelectAll(true);return false" style="color:var(--accent)">All</a>'
+    + ' · <a href="#" onclick="faSelectAll(false);return false" style="color:var(--accent)">None</a>'
+    + ' · <a href="#" onclick="faSelectStale();return false" style="color:var(--accent)">Stale only</a>'
+    + '</span></div>';
+  h += '<div style="max-height:400px;overflow-y:auto">';
+  entities.forEach(e => {
+    const cached = S.browseCache[e.key] || cacheGet(e.key);
+    const hasCache = cached && cached.count !== undefined;
+    const count = hasCache ? cached.count : null;
+    const age = hasCache && cached.fetchedAt ? Date.now() - cached.fetchedAt : null;
+    const stale = hasCache ? (cached._stale || (age && age > getCacheTTL())) : true;
+    const ageStr = age ? _formatAge(age) : '';
+
+    let cacheInfo = '';
+    if (hasCache) {
+      cacheInfo = '<span style="color:var(--bright)">' + count + ' items</span>'
+        + '<span style="color:var(--dim);margin-left:8px">' + ageStr + '</span>';
+      if (!stale) {
+        cacheInfo += ' <span style="color:var(--accent);font-size:9px;text-transform:uppercase;letter-spacing:.05em">fresh</span>';
+      } else {
+        cacheInfo += ' <span style="color:var(--warn);font-size:9px;text-transform:uppercase;letter-spacing:.05em">stale</span>';
+      }
+    } else {
+      cacheInfo = '<span style="color:var(--dim)">not fetched</span>';
+    }
+
+    h += '<div class="fetch-all-row" id="fa-' + e.key + '" data-key="' + e.key + '" data-stale="' + (stale ? 'true' : 'false') + '" '
+      + 'style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid rgba(128,128,128,.1);font-family:var(--mono);font-size:12px">'
+      + '<label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1">'
+      + '<input type="checkbox" class="fa-cb" data-key="' + e.key + '" ' + (stale ? 'checked' : '') + ' style="accent-color:var(--accent)">'
+      + '<span class="fa-icon" style="display:inline-block;width:16px;text-align:center;color:var(--dim)">·</span>'
+      + '<span>' + esc(e.label) + '</span>'
+      + '</label>'
+      + '<span class="fa-count" style="font-size:11px;text-align:right">' + cacheInfo + '</span>'
+      + '</div>';
+  });
+  h += '</div>'
+    + '<div style="margin-top:var(--sp-3);display:flex;justify-content:space-between;align-items:center">'
+    + '<span id="fa-status" style="font-size:12px;color:var(--dim)"></span>'
+    + '<button class="btn btn-s btn-xs" id="fa-pause-btn" onclick="pauseFetchAll()" style="display:none">Pause</button>'
+    + '</div>';
+
+  openModal(title, h, [
+    { label: 'Cancel', cls: 'btn-s', action: closeModal },
+    { label: actionLabel, cls: 'btn-p', action: onAction }
+  ]);
+}
+
+async function fetchAllEntities() {
+  _buildEntityChecklist('Fetch All Entities', 'Fetch Selected', startFetchAll);
+}
+
+let _fetchAllES = null;
+
+function pauseFetchAll() {
+  if (_fetchAllES) { _fetchAllES.close(); _fetchAllES = null; }
+  document.getElementById('fa-status').textContent = 'Paused';
+  document.getElementById('fa-pause-btn').style.display = 'none';
+  document.querySelectorAll('.fa-cb').forEach(c => c.disabled = false);
+}
+
+function startFetchAll() {
+  const checked = Array.from(document.querySelectorAll('.fa-cb:checked')).map(c => c.dataset.key);
+  if (!checked.length) { toast('Select at least one entity'); return; }
+
+  document.getElementById('fa-pause-btn').style.display = 'inline-block';
+  document.getElementById('fa-status').textContent = 'Connecting...';
+  document.querySelectorAll('.fa-cb').forEach(c => c.disabled = true);
+
+  const url = '/api/fetch-all/stream?session=' + encodeURIComponent(S.session) + '&entities=' + checked.join(',');
+  const es = new EventSource(url);
+  _fetchAllES = es;
+
+  es.onmessage = function(e) {
+    const d = JSON.parse(e.data);
+
+    if (d.type === 'entity_start') {
+      const row = document.getElementById('fa-' + d.key);
+      if (row) {
+        row.querySelector('.fa-icon').innerHTML = '&#8635;';
+        row.querySelector('.fa-icon').style.color = 'var(--accent)';
+      }
+      document.getElementById('fa-status').textContent = 'Fetching ' + d.label + '...';
+    }
+
+    if (d.type === 'entity_complete') {
+      const row = document.getElementById('fa-' + d.key);
+      if (row) {
+        row.querySelector('.fa-icon').innerHTML = '&#10003;';
+        row.querySelector('.fa-icon').style.color = 'var(--accent)';
+        row.querySelector('.fa-count').innerHTML = '<span style="color:var(--bright)">' + d.count + ' items</span> <span style="color:var(--accent);font-size:9px">just now</span>';
+      }
+      S.browseCache[d.key] = { rows: d.rows, columns: d.columns, count: d.count };
+      cacheSet(d.key, { rows: d.rows, columns: d.columns, count: d.count });
+      const pill = document.querySelector('.entity-pill[data-key="' + d.key + '"]');
+      if (pill) {
+        let badge = pill.querySelector('.badge');
+        if (!badge) { badge = document.createElement('span'); badge.className = 'badge'; pill.appendChild(badge); }
+        badge.textContent = d.count; badge.style.opacity = '1';
+      }
+      document.getElementById('fa-status').textContent = d.completed + '/' + d.total_entities + ' entities';
+      const built = buildHealthFromBrowseCache();
+      if (built) { renderHealth(built); updatePillsFromHealth(built); }
+    }
+
+    if (d.type === 'entity_error') {
+      const row = document.getElementById('fa-' + d.key);
+      if (row) {
+        row.querySelector('.fa-icon').innerHTML = '&#10007;';
+        row.querySelector('.fa-icon').style.color = 'var(--err)';
+        row.querySelector('.fa-count').innerHTML = '<span style="color:var(--err)">' + esc((d.error || 'Error').substring(0, 40)) + '</span>';
+      }
+    }
+
+    if (d.type === 'all_complete') {
+      es.close(); _fetchAllES = null;
+      document.getElementById('fa-status').innerHTML = '<span style="color:var(--accent)">Complete</span>';
+      document.getElementById('fa-pause-btn').style.display = 'none';
+      document.querySelectorAll('.fa-cb').forEach(c => c.disabled = false);
+      const built = buildHealthFromBrowseCache();
+      if (built) { renderHealth(built); updatePillsFromHealth(built); cacheSet('_health', built); }
+    }
+  };
+
+  es.onerror = function() {
+    es.close(); _fetchAllES = null;
+    document.getElementById('fa-status').textContent = 'Connection lost';
+    document.getElementById('fa-pause-btn').style.display = 'none';
+    document.querySelectorAll('.fa-cb').forEach(c => c.disabled = false);
   };
 }
 
