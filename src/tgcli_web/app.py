@@ -475,12 +475,14 @@ async def _browse_stream(
     queue: asyncio.Queue = asyncio.Queue()
     _DONE = object()
 
-    def _on_progress(items: int, total: int, batch: int) -> None:
-        queue.put_nowait({"type": "progress", "page": batch,
+    def _on_progress(items: int, total: int, batch: int, batch_size: int = 1, total_pages: int = 0) -> None:
+        queue.put_nowait({"type": "progress", "batch": batch, "batch_size": batch_size,
+                          "total_pages": total_pages,
                           "items": items, "total": total, "has_more": items < total})
 
-    def _on_throttle(failed: int, retry_after: int) -> None:
-        queue.put_nowait({"type": "throttled", "retry_after": retry_after, "failed": failed})
+    def _on_throttle(failed: int, retry_after: int, items_so_far: int = 0, total: int = 0) -> None:
+        queue.put_nowait({"type": "throttled", "retry_after": retry_after, "failed": failed,
+                          "items": items_so_far, "total": total})
 
     async def _run() -> list[dict]:
         try:
@@ -2276,16 +2278,16 @@ async function loadEntity(key) {
       let remaining = wait;
       const banner = document.getElementById('fetch-banner');
       banner.style.borderColor = 'var(--warn)'; banner.style.background = 'var(--warn-bg)';
-      const timer = setInterval(() => {
-        remaining--;
-        updateBanner('<span style="color:var(--warn)">Rate limited — retrying in ' + remaining + 's (attempt ' + d.attempt + '/' + d.max_attempts + '). '
-          + '<button class="btn btn-s btn-xs" style="margin-left:6px" onclick="pauseBrowse()">Pause</button> '
-          + '<span style="font-size:10px">Adjust reads/min in Settings to match your API limit.</span></span>');
-        if (remaining <= 0) clearInterval(timer);
-      }, 1000);
-      updateBanner('<span style="color:var(--warn)">Rate limited — retrying in ' + wait + 's (attempt ' + d.attempt + '/' + d.max_attempts + '). '
-        + '<button class="btn btn-s btn-xs" style="margin-left:6px" onclick="pauseBrowse()">Pause</button> '
-        + '<span style="font-size:10px">Adjust reads/min in Settings to match your API limit.</span></span>');
+      const itemsCtx = d.items && d.total ? d.items + ' of ' + d.total + ' (' + Math.round(d.items/d.total*100) + '%) fetched' : '';
+      function renderThrottle(secs) {
+        updateBanner(
+          (itemsCtx ? '<span style="color:var(--dim);margin-right:8px">' + itemsCtx + '</span>' : '')
+          + '<span style="color:var(--warn)">Rate limited — waiting ' + secs + 's (' + (d.failed||1) + ' request' + ((d.failed||1)>1?'s':'') + ' retrying)'
+          + '</span> <button class="btn btn-s btn-xs" style="margin-left:6px" onclick="pauseBrowse()">Pause</button>'
+          + ' <span style="font-size:10px;color:var(--dim)">Adjust reads/min in Settings.</span>');
+      }
+      renderThrottle(wait);
+      const timer = setInterval(() => { remaining--; renderThrottle(remaining); if (remaining <= 0) clearInterval(timer); }, 1000);
       return;
     }
     if (d.type === 'retrying') {
@@ -2300,16 +2302,21 @@ async function loadEntity(key) {
     if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
       const total = d.total || apiTotal || 0;
+      const banner = document.getElementById('fetch-banner');
+      banner.style.borderColor = ''; banner.style.background = '';
       let detail;
       if (total > 0) {
         const pct = Math.round(d.items / total * 100);
-        detail = d.items + ' of ' + total + ' items (' + pct + '%)';
+        detail = d.items + ' of ' + total + ' (' + pct + '%)';
       } else {
-        detail = d.items + ' items loaded';
+        detail = d.items + ' items';
       }
+      const batchInfo = d.total_pages > 1
+        ? ' — batch ' + d.batch + '/' + (d.total_pages ? Math.ceil(d.total_pages / (d.batch_size||1)) : '?') + ' (' + (d.batch_size||1) + ' concurrent)'
+        : '';
       const cfgRate = parseInt(localStorage.getItem('tg-cfg-reads')) || 60;
-      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — page ' + d.page + ', ' + detail
-        + ' <span style="color:var(--dim);font-size:10px;margin-left:6px">(' + cfgRate + ' reads/min configured)</span>'
+      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — ' + detail + batchInfo
+        + ' <span style="color:var(--dim);font-size:10px;margin-left:6px">(' + cfgRate + ' reads/min)</span>'
         + ' <button class="btn btn-s btn-xs" style="margin-left:6px;height:20px;font-size:9px" onclick="pauseBrowse()">Pause</button>';
       updateBanner(msg);
     } else if (d.type === 'complete') {
@@ -2749,7 +2756,10 @@ function renderHealthEmpty() {
     + '</div>'
     + '<div class="health-card"><div class="health-cat">Internet Security</div>'
     + '<div class="health-row"><span class="hr-label">DNS Profiles</span><span class="hr-stats">' + v('dns_profiles', []) + '</span></div>'
-    + '<div style="margin-top:var(--sp-3)"><button class="btn btn-p btn-xs" onclick="loadHealthDashboard()">Fetch Full Details</button></div></div>';
+    + '<div style="margin-top:var(--sp-3)">'
+    + '<button class="btn btn-p btn-xs" onclick="loadHealthDashboard(false)">Fetch Full Details</button> '
+    + '<button class="btn btn-s btn-xs" onclick="loadHealthDashboard(true)">Refresh from API</button>'
+    + '</div></div>';
   document.getElementById('health-panel').style.display = 'block';
 }
 
@@ -2780,20 +2790,22 @@ function buildHealthFromBrowseCache() {
       d[hKey] = stats; found++;
     } else if (c?.count !== undefined) {
       d[hKey] = { total: c.count }; found++;
-    } else { d[hKey] = { total: 0 }; }
+    }
   }
   return found > 0 ? d : null;
 }
 
-async function loadHealthDashboard() {
-  const built = buildHealthFromBrowseCache();
-  const totalEntities = Object.keys(HEALTH_TO_ENTITY).length;
-  const cachedEntities = built ? Object.values(built).filter(v => v.total !== undefined).length : 0;
-  if (built && cachedEntities >= totalEntities) {
-    renderHealth(built); updatePillsFromHealth(built);
-    cacheSet('_health', built);
-    toast('Overview built from cached data', 'success');
-    return;
+async function loadHealthDashboard(force) {
+  if (!force) {
+    const built = buildHealthFromBrowseCache();
+    const totalEntities = Object.keys(HEALTH_TO_ENTITY).length;
+    const cachedEntities = built ? Object.values(built).filter(v => v.total !== undefined).length : 0;
+    if (built && cachedEntities >= totalEntities) {
+      renderHealth(built); updatePillsFromHealth(built);
+      cacheSet('_health', built);
+      toast('Overview built from cached data', 'success');
+      return;
+    }
   }
   renderHealthEmpty();
   document.getElementById('health-panel').style.display = 'block';
