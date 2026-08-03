@@ -1971,8 +1971,13 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .help-tip .ht-dismiss { background: rgba(0,0,0,.2); border: none; color: #000; font-size: 10px; padding: 2px 8px; border-radius: 3px; cursor: pointer; margin-top: 4px; float: right; }
 
 /* ── Fetch Banner ──────────────────────────────────────────── */
-.fetch-banner { background: var(--accent-bg); border: 1px solid var(--accent); border-radius: var(--r); padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-3); font-family: var(--mono); font-size: var(--fs-sm); color: var(--accent); display: flex; align-items: center; gap: var(--sp-3); position: sticky; top: 0; z-index: 10; }
+.fetch-banner { background: var(--accent-bg); border: 1px solid var(--accent); border-radius: var(--r); padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-3); font-family: var(--mono); font-size: var(--fs-sm); color: var(--accent); position: sticky; top: 0; z-index: 10; }
 .fetch-banner .fb-spinner { width: 14px; height: 14px; border: 2px solid var(--accent); border-top-color: transparent; border-radius: 50%; animation: spin .6s linear infinite; flex-shrink: 0; }
+.fb-progress { height: 3px; background: rgba(128,128,128,.15); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+.fb-progress-bar { height: 100%; background: var(--accent); border-radius: 2px; transition: width .3s ease; min-width: 0; }
+.fb-throttle { background: var(--warn-bg); border: 1px solid rgba(255,170,0,.3); border-radius: 6px; padding: 8px 14px; margin-top: 8px; font-size: 12px; font-family: var(--mono); display: none; }
+.fb-throttle .ft-main { color: var(--warn); font-weight: 600; }
+.fb-throttle .ft-help { color: var(--dim); font-size: 10px; margin-top: 2px; }
 
 .browse-error { text-align: center; padding: var(--sp-5); color: var(--dim); }
 .browse-error .be-msg { margin-bottom: var(--sp-3); font-family: var(--mono); font-size: 12px; color: var(--err); }
@@ -2035,7 +2040,15 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 
   <!-- Main content (hidden until connected) -->
   <div id="main-content" style="display:none">
-    <div class="fetch-banner" id="fetch-banner" style="display:none"><div class="fb-spinner"></div><span id="fetch-banner-text">Fetching data...</span></div>
+    <div class="fetch-banner" id="fetch-banner" style="display:none">
+      <div style="display:flex;align-items:center;gap:10px">
+        <div class="fb-spinner"></div>
+        <span id="fetch-banner-text" style="flex:1">Fetching data...</span>
+        <button class="btn btn-s btn-xs" id="fb-pause-btn" onclick="pauseBrowse()" style="display:none">Pause</button>
+      </div>
+      <div class="fb-progress" id="fb-progress" style="display:none"><div class="fb-progress-bar" id="fb-progress-bar" style="width:0%"></div></div>
+      <div class="fb-throttle" id="fb-throttle"></div>
+    </div>
     <div class="panel" id="health-panel" style="display:none"><div class="health-grid" id="health-grid"></div></div>
     <div class="bulk-bar">
       <button class="btn btn-p" onclick="openExportModal()">Export All to ZIP</button>
@@ -2393,21 +2406,21 @@ async function loadEntity(key) {
     if (d.type === 'throttled') {
       const wait = d.retry_after || 60;
       let remaining = wait;
+      const throttleEl = document.getElementById('fb-throttle');
       const banner = document.getElementById('fetch-banner');
-      banner.style.borderColor = 'var(--warn)'; banner.style.background = 'var(--warn-bg)';
-      const itemsCtx = d.items && d.total ? d.items + ' of ' + d.total + ' (' + Math.round(d.items/d.total*100) + '%) fetched' : '';
+      banner.style.borderColor = 'var(--warn)';
+
       function renderThrottle(secs) {
-        updateBanner(
-          (itemsCtx ? '<span style="color:var(--dim);margin-right:8px">' + itemsCtx + '</span>' : '')
-          + '<span style="color:var(--warn)">Rate limited — waiting ' + secs + 's (' + (d.failed||1) + ' request' + ((d.failed||1)>1?'s':'') + ' retrying)'
-          + '</span> <button class="btn btn-s btn-xs" style="margin-left:6px" onclick="pauseBrowse()">Pause</button>'
-          + ' <span style="font-size:10px;color:var(--dim)">Adjust reads/min in Settings.</span>');
+        throttleEl.style.display = 'block';
+        throttleEl.innerHTML = '<div class="ft-main">&#9888; Rate limited — ' + (d.failed||1) + ' request' + ((d.failed||1)>1?'s':'') + ' retrying, waiting ' + secs + 's</div>'
+          + '<div class="ft-help">Reduce concurrent requests or reads/min in Settings</div>';
       }
       renderThrottle(wait);
       const timer = setInterval(() => { remaining--; renderThrottle(remaining); if (remaining <= 0) clearInterval(timer); }, 1000);
       return;
     }
     if (d.type === 'retrying') {
+      document.getElementById('fb-throttle').style.display = 'none';
       const banner = document.getElementById('fetch-banner');
       banner.style.borderColor = ''; banner.style.background = '';
       return;
@@ -2419,28 +2432,43 @@ async function loadEntity(key) {
     if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
       const total = d.total || apiTotal || 0;
+      // Hide throttle strip on progress (throttle resolved)
+      document.getElementById('fb-throttle').style.display = 'none';
       const banner = document.getElementById('fetch-banner');
       banner.style.borderColor = ''; banner.style.background = '';
-      let detail;
+      document.getElementById('fb-pause-btn').style.display = 'inline-block';
+
+      let detail = '';
+      let pct = 0;
       if (total > 0) {
-        const pct = Math.round(d.items / total * 100);
-        detail = d.items + ' of ' + total + ' (' + pct + '%)';
+        pct = Math.round(d.items / total * 100);
+        detail = d.items + '/' + total + ' (' + pct + '%)';
       } else {
         detail = d.items + ' items';
       }
       const batchInfo = d.total_pages > 1
-        ? ' — batch ' + d.batch + '/' + (d.total_pages ? Math.ceil(d.total_pages / (d.batch_size||1)) : '?') + ' (' + (d.batch_size||1) + ' concurrent)'
+        ? '  batch ' + d.batch + '/' + Math.ceil(d.total_pages / (d.batch_size||1)) + ' (' + (d.batch_size||1) + ' concurrent)'
         : '';
-      const cfgRate = parseInt(localStorage.getItem('tg-cfg-reads')) || 60;
-      const msg = 'Fetching ' + esc(key) + '... ' + elapsed + 's — ' + detail + batchInfo
-        + ' <span style="color:var(--dim);font-size:10px;margin-left:6px">(' + cfgRate + ' reads/min)</span>'
-        + ' <button class="btn btn-s btn-xs" style="margin-left:6px;height:20px;font-size:9px" onclick="pauseBrowse()">Pause</button>';
-      updateBanner(msg);
+
+      document.getElementById('fetch-banner-text').innerHTML =
+        '<strong>' + esc(key) + '</strong> — ' + detail + batchInfo
+        + ' <span style="color:var(--dim);font-size:10px;margin-left:8px">' + elapsed + 's</span>';
+
+      // Update progress bar
+      const progressEl = document.getElementById('fb-progress');
+      const barEl = document.getElementById('fb-progress-bar');
+      if (total > 0) {
+        progressEl.style.display = 'block';
+        barEl.style.width = pct + '%';
+      }
     } else if (d.type === 'complete') {
       es.close(); S._browseES = null;
       document.getElementById('browse-loading').style.display = 'none';
       const bEl = document.getElementById('fetch-banner');
       bEl.style.borderColor = ''; bEl.style.background = '';
+      document.getElementById('fb-progress').style.display = 'none';
+      document.getElementById('fb-throttle').style.display = 'none';
+      document.getElementById('fb-pause-btn').style.display = 'none';
       hideBanner();
       S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
       cacheSet(key, d); showBrowseTable(d); pushUrl();
@@ -2449,6 +2477,9 @@ async function loadEntity(key) {
       document.getElementById('browse-loading').style.display = 'none';
       const bEl2 = document.getElementById('fetch-banner');
       bEl2.style.borderColor = ''; bEl2.style.background = '';
+      document.getElementById('fb-progress').style.display = 'none';
+      document.getElementById('fb-throttle').style.display = 'none';
+      document.getElementById('fb-pause-btn').style.display = 'none';
       hideBanner();
       showBrowseError(d.message);
     }
@@ -2684,7 +2715,7 @@ function showBanner(text) {
   S.activeFetches++;
   const b = document.getElementById('fetch-banner');
   const t = document.getElementById('fetch-banner-text');
-  b.style.display = 'flex'; t.textContent = text || 'Fetching...';
+  b.style.display = 'block'; t.textContent = text || 'Fetching...';
 }
 function updateBanner(text) { document.getElementById('fetch-banner-text').innerHTML = text; }
 function hideBanner() {
@@ -3411,12 +3442,7 @@ function startFetchAll() {
     }
 
     if (d.type === 'entity_throttled') {
-      const row = document.getElementById('fa-' + d.key);
-      if (row) {
-        const ctx = d.items && d.total ? d.items + '/' + d.total + ' fetched' : '';
-        row.querySelector('.fa-count').innerHTML = '<span style="color:var(--warn)">' + ctx + ' — 429 waiting ' + d.retry_after + 's</span>';
-      }
-      document.getElementById('fa-status').innerHTML = '<span style="color:var(--warn)">Rate limited on ' + d.key + ' — waiting ' + d.retry_after + 's (' + (d.failed||1) + ' retrying)</span>';
+      document.getElementById('fa-status').innerHTML = '<span style="color:var(--warn)">&#9888; Rate limited on ' + esc(d.key) + ' — ' + (d.failed||1) + ' retrying, waiting ' + d.retry_after + 's</span>';
     }
 
     if (d.type === 'entity_complete') {
