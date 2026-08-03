@@ -1149,23 +1149,55 @@ async def _fetch_all_gen(session: str, entity_filter: set = None) -> AsyncGenera
     yield _sse({"type": "start", "entities": [{"key": e.key, "label": e.label} for e in entities],
                 "total_entities": len(entities)})
 
+    total_entities = len(entities) + len([e for e in EXPORT_REGISTRY if e.singleton and (not entity_filter or e.key in entity_filter)])
     completed = 0
     for entity in entities:
         yield _sse({"type": "entity_start", "key": entity.key, "label": entity.label})
         try:
-            nodes = await asyncio.to_thread(
-                client.paginate_parallel, entity.query, entity.data_key,
-                reads_per_min=rpm, max_concurrent=mc, page_size=ps)
+            queue: asyncio.Queue = asyncio.Queue()
+            _DONE = object()
+
+            def _on_progress(items, total, batch, batch_size=1, total_pages=0):
+                queue.put_nowait({"type": "entity_progress", "key": entity.key,
+                                  "items": items, "total": total, "batch": batch,
+                                  "batch_size": batch_size, "total_pages": total_pages})
+
+            def _on_throttle(failed, retry_after, items_so_far=0, total_count=0):
+                queue.put_nowait({"type": "entity_throttled", "key": entity.key,
+                                  "failed": failed, "retry_after": retry_after,
+                                  "items": items_so_far, "total": total_count})
+
+            async def _run_fetch():
+                try:
+                    result = await asyncio.to_thread(
+                        client.paginate_parallel, entity.query, entity.data_key,
+                        reads_per_min=rpm, max_concurrent=mc, page_size=ps,
+                        on_progress=_on_progress, on_throttle=_on_throttle)
+                    queue.put_nowait(_DONE)
+                    return result
+                except Exception as exc:
+                    queue.put_nowait({"type": "entity_error", "key": entity.key, "error": str(exc)})
+                    queue.put_nowait(_DONE)
+                    return []
+
+            task = asyncio.create_task(_run_fetch())
+            while True:
+                evt = await queue.get()
+                if evt is _DONE:
+                    break
+                yield _sse(evt)
+
+            nodes = await task
             rows = [_flatten_node(n) for n in nodes]
             columns = _auto_columns(rows, entity.key)
             completed += 1
             yield _sse({"type": "entity_complete", "key": entity.key, "label": entity.label,
                         "count": len(rows), "columns": columns, "rows": rows,
-                        "completed": completed, "total_entities": len(entities)})
+                        "completed": completed, "total_entities": total_entities})
         except Exception as exc:
             completed += 1
             yield _sse({"type": "entity_error", "key": entity.key, "label": entity.label,
-                        "error": str(exc), "completed": completed, "total_entities": len(entities)})
+                        "error": str(exc), "completed": completed, "total_entities": total_entities})
 
     # Also fetch singletons
     singletons = [e for e in EXPORT_REGISTRY if e.singleton]
@@ -3363,6 +3395,28 @@ function startFetchAll() {
         row.querySelector('.fa-icon').style.color = 'var(--accent)';
       }
       document.getElementById('fa-status').textContent = 'Fetching ' + d.label + '...';
+    }
+
+    if (d.type === 'entity_progress') {
+      const row = document.getElementById('fa-' + d.key);
+      if (row && d.total > 0) {
+        const pct = Math.round(d.items / d.total * 100);
+        const batchInfo = d.total_pages > 1 ? ' batch ' + d.batch + '/' + Math.ceil(d.total_pages / (d.batch_size||1)) : '';
+        row.querySelector('.fa-count').innerHTML = '<span style="color:var(--accent)">' + d.items + '/' + d.total + ' (' + pct + '%)' + batchInfo + '</span>';
+      }
+      const statusEl = document.getElementById('fa-status');
+      if (d.total > 0) {
+        statusEl.textContent = d.key + ' — ' + d.items + '/' + d.total + ' (' + Math.round(d.items/d.total*100) + '%)';
+      }
+    }
+
+    if (d.type === 'entity_throttled') {
+      const row = document.getElementById('fa-' + d.key);
+      if (row) {
+        const ctx = d.items && d.total ? d.items + '/' + d.total + ' fetched' : '';
+        row.querySelector('.fa-count').innerHTML = '<span style="color:var(--warn)">' + ctx + ' — 429 waiting ' + d.retry_after + 's</span>';
+      }
+      document.getElementById('fa-status').innerHTML = '<span style="color:var(--warn)">Rate limited on ' + d.key + ' — waiting ' + d.retry_after + 's (' + (d.failed||1) + ' retrying)</span>';
     }
 
     if (d.type === 'entity_complete') {
