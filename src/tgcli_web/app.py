@@ -477,7 +477,7 @@ async def _browse_stream(
 
     def _on_progress(items: int, total: int, batch: int, batch_size: int = 1, total_pages: int = 0) -> None:
         queue.put_nowait({"type": "progress", "batch": batch, "batch_size": batch_size,
-                          "total_pages": total_pages,
+                          "total_batches": total_pages,
                           "items": items, "total": total, "has_more": items < total})
 
     def _on_throttle(failed: int, retry_after: int, items_so_far: int = 0, total: int = 0) -> None:
@@ -1160,7 +1160,7 @@ async def _fetch_all_gen(session: str, entity_filter: set = None) -> AsyncGenera
             def _on_progress(items, total, batch, batch_size=1, total_pages=0):
                 queue.put_nowait({"type": "entity_progress", "key": entity.key,
                                   "items": items, "total": total, "batch": batch,
-                                  "batch_size": batch_size, "total_pages": total_pages})
+                                  "batch_size": batch_size, "total_batches": total_pages})
 
             def _on_throttle(failed, retry_after, items_so_far=0, total_count=0):
                 queue.put_nowait({"type": "entity_throttled", "key": entity.key,
@@ -2446,8 +2446,8 @@ async function loadEntity(key) {
       } else {
         detail = d.items + ' items';
       }
-      const batchInfo = d.total_pages > 1
-        ? '  batch ' + d.batch + '/' + Math.ceil(d.total_pages / (d.batch_size||1)) + ' (' + (d.batch_size||1) + ' concurrent)'
+      const batchInfo = d.total_batches > 1
+        ? '  batch ' + d.batch + '/' + d.total_batches + ' (' + (d.batch_size||1) + ' concurrent)'
         : '';
 
       document.getElementById('fetch-banner-text').innerHTML =
@@ -3432,12 +3432,14 @@ function startFetchAll() {
       const row = document.getElementById('fa-' + d.key);
       if (row && d.total > 0) {
         const pct = Math.round(d.items / d.total * 100);
-        const batchInfo = d.total_pages > 1 ? ' batch ' + d.batch + '/' + Math.ceil(d.total_pages / (d.batch_size||1)) : '';
+        const batchInfo = d.total_batches > 1 ? ' batch ' + d.batch + '/' + d.total_batches + ' (' + (d.batch_size||1) + ' concurrent)' : '';
         row.querySelector('.fa-count').innerHTML = '<span style="color:var(--accent)">' + d.items + '/' + d.total + ' (' + pct + '%)' + batchInfo + '</span>';
       }
       const statusEl = document.getElementById('fa-status');
       if (d.total > 0) {
-        statusEl.textContent = d.key + ' — ' + d.items + '/' + d.total + ' (' + Math.round(d.items/d.total*100) + '%)';
+        const pct2 = Math.round(d.items / d.total * 100);
+        const bInfo = d.total_batches > 1 ? '  batch ' + d.batch + '/' + d.total_batches + ' (' + (d.batch_size||1) + ' concurrent)' : '';
+        statusEl.textContent = d.key + ' — ' + d.items + '/' + d.total + ' (' + pct2 + '%)' + bInfo;
       }
     }
 
