@@ -665,20 +665,20 @@ async def health_dashboard(session: str = Query(...)):
         return await asyncio.to_thread(client.execute_once, query_str)
 
     try:
-        # Use lightweight queries — only fetch fields needed for health stats
+        # Use CLI's lightweight HEALTH_* query constants
         r_nets, r_conns, r_res, r_users, r_groups, r_accts, r_devs, r_sers, r_pols, r_cas, r_gws, r_ars = await asyncio.gather(
-            fetch_light('{ remoteNetworks(first: null, after: "0") { totalCount edges { node { id } } } }'),
-            fetch_light('{ connectors(first: null, after: "0") { totalCount edges { node { id state remoteNetwork { id } } } } }'),
-            fetch_light('{ resources(first: 1, after: "0") { totalCount } }'),
-            fetch_light('{ users(first: null, after: "0") { totalCount edges { node { id type } } } }'),
-            fetch_light('{ groups(first: null, after: "0") { totalCount edges { node { id type users { edges { node { id } } } } } } }'),
-            fetch_light('{ serviceAccounts(first: null, after: "0") { totalCount edges { node { id keys { edges { node { id status } } } } } } }'),
-            fetch_light('{ devices(first: null, after: "0") { totalCount edges { node { id osName } } } }'),
-            fetch_light('{ serialNumbers(first: null, after: "0") { totalCount edges { node { id matchedDevices { id } } } } }'),
-            fetch_light('{ securityPolicies(first: null, after: "0") { totalCount } }'),
-            fetch_light('{ certificateAuthorities(first: null, after: "0") { totalCount edges { node { ... on SSHCertificateAuthority { id } ... on X509CertificateAuthority { id } } } } }'),
-            fetch_light('{ gateways(first: null, after: "0") { totalCount edges { node { id sshCA { id } x509CA { id } } } } }'),
-            fetch_light('{ accessRequests(first: null, after: "0") { totalCount edges { node { id status } } } }'),
+            fetch_light(net_q.HEALTH_NETWORKS),
+            fetch_light(conn_q.HEALTH_CONNECTORS),
+            fetch_light(res_q.HEALTH_RESOURCES),
+            fetch_light(usr_q.HEALTH_USERS),
+            fetch_light(grp_q.HEALTH_GROUPS),
+            fetch_light(acc_q.HEALTH_ACCOUNTS),
+            fetch_light(dev_q.HEALTH_DEVICES),
+            fetch_light(dev_q.HEALTH_SERIAL_NUMBERS),
+            fetch_light(pol_q.HEALTH_POLICIES),
+            fetch_light(cas_q.HEALTH_CAS),
+            fetch_light(gw_q.HEALTH_GATEWAYS),
+            fetch_light(ar_q.HEALTH_ACCESS_REQUESTS),
         )
         nets = [e["node"] for e in r_nets["data"]["remoteNetworks"].get("edges", [])]
         conns = [e["node"] for e in r_conns["data"]["connectors"].get("edges", [])]
