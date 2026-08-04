@@ -475,9 +475,9 @@ async def _browse_stream(
     queue: asyncio.Queue = asyncio.Queue()
     _DONE = object()
 
-    def _on_progress(items: int, total: int, batch: int, batch_size: int = 1, total_pages: int = 0) -> None:
+    def _on_progress(items: int, total: int, batch: int, batch_size: int = 1, total_batches: int = 0, requests: int = 0) -> None:
         queue.put_nowait({"type": "progress", "batch": batch, "batch_size": batch_size,
-                          "total_batches": total_pages,
+                          "total_batches": total_batches, "requests": requests,
                           "items": items, "total": total, "has_more": items < total})
 
     def _on_throttle(failed: int, retry_after: int, items_so_far: int = 0, total: int = 0) -> None:
@@ -1157,10 +1157,10 @@ async def _fetch_all_gen(session: str, entity_filter: set = None) -> AsyncGenera
             queue: asyncio.Queue = asyncio.Queue()
             _DONE = object()
 
-            def _on_progress(items, total, batch, batch_size=1, total_pages=0):
+            def _on_progress(items, total, batch, batch_size=1, total_batches=0, requests=0):
                 queue.put_nowait({"type": "entity_progress", "key": entity.key,
                                   "items": items, "total": total, "batch": batch,
-                                  "batch_size": batch_size, "total_batches": total_pages})
+                                  "batch_size": batch_size, "total_batches": total_batches, "requests": requests})
 
             def _on_throttle(failed, retry_after, items_so_far=0, total_count=0):
                 queue.put_nowait({"type": "entity_throttled", "key": entity.key,
@@ -2047,6 +2047,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
         <button class="btn btn-s btn-xs" id="fb-pause-btn" onclick="pauseBrowse()" style="display:none">Pause</button>
       </div>
       <div class="fb-progress" id="fb-progress" style="display:none"><div class="fb-progress-bar" id="fb-progress-bar" style="width:0%"></div></div>
+      <div id="fb-stats" style="font-family:var(--mono);font-size:10px;color:var(--dim);margin-top:4px;letter-spacing:.02em;display:none"></div>
       <div class="fb-throttle" id="fb-throttle"></div>
     </div>
     <div class="panel" id="health-panel" style="display:none"><div class="health-grid" id="health-grid"></div></div>
@@ -2432,7 +2433,6 @@ async function loadEntity(key) {
     if (d.type === 'progress') {
       const elapsed = Math.round((Date.now() - loadStart) / 1000);
       const total = d.total || apiTotal || 0;
-      // Hide throttle strip on progress (throttle resolved)
       document.getElementById('fb-throttle').style.display = 'none';
       const banner = document.getElementById('fetch-banner');
       banner.style.borderColor = ''; banner.style.background = '';
@@ -2446,21 +2446,29 @@ async function loadEntity(key) {
       } else {
         detail = d.items + ' items';
       }
-      const batchInfo = d.total_batches > 1
-        ? '  batch ' + d.batch + '/' + d.total_batches + ' (' + (d.batch_size||1) + ' concurrent)'
-        : '';
 
       document.getElementById('fetch-banner-text').innerHTML =
-        '<strong>' + esc(key) + '</strong> — ' + detail + batchInfo
-        + ' <span style="color:var(--dim);font-size:10px;margin-left:8px">' + elapsed + 's</span>';
+        '<strong>' + esc(key) + '</strong> — ' + detail;
 
-      // Update progress bar
+      // Progress bar
       const progressEl = document.getElementById('fb-progress');
       const barEl = document.getElementById('fb-progress-bar');
       if (total > 0) {
         progressEl.style.display = 'block';
         barEl.style.width = pct + '%';
       }
+
+      // Operational stats line
+      const cfgRate = parseInt(localStorage.getItem('tg-cfg-reads')) || 60;
+      const statsEl = document.getElementById('fb-stats');
+      const parts = [];
+      if (d.total_batches > 1) parts.push('batch ' + d.batch + '/' + d.total_batches);
+      if (d.batch_size > 1) parts.push(d.batch_size + ' concurrent');
+      if (d.requests) parts.push(d.requests + ' requests');
+      parts.push(elapsed + 's elapsed');
+      parts.push(cfgRate + ' reads/min');
+      statsEl.textContent = parts.join(' · ');
+      statsEl.style.display = 'block';
     } else if (d.type === 'complete') {
       es.close(); S._browseES = null;
       document.getElementById('browse-loading').style.display = 'none';
@@ -2468,6 +2476,7 @@ async function loadEntity(key) {
       bEl.style.borderColor = ''; bEl.style.background = '';
       document.getElementById('fb-progress').style.display = 'none';
       document.getElementById('fb-throttle').style.display = 'none';
+      document.getElementById('fb-stats').style.display = 'none';
       document.getElementById('fb-pause-btn').style.display = 'none';
       hideBanner();
       S.browseData = d; S.browseCache[key] = d; S.browseRaw[key] = d.rows;
@@ -3413,6 +3422,7 @@ function startFetchAll() {
   document.querySelectorAll('.fa-cb').forEach(c => c.disabled = true);
 
   const url = '/api/fetch-all/stream?session=' + encodeURIComponent(S.session) + '&entities=' + checked.join(',');
+  S._fetchAllStart = Date.now();
   const es = new EventSource(url);
   _fetchAllES = es;
 
@@ -3432,19 +3442,28 @@ function startFetchAll() {
       const row = document.getElementById('fa-' + d.key);
       if (row && d.total > 0) {
         const pct = Math.round(d.items / d.total * 100);
-        const batchInfo = d.total_batches > 1 ? ' batch ' + d.batch + '/' + d.total_batches + ' (' + (d.batch_size||1) + ' concurrent)' : '';
+        const batchInfo = d.total_batches > 1 ? ' batch ' + d.batch + '/' + d.total_batches : '';
         row.querySelector('.fa-count').innerHTML = '<span style="color:var(--accent)">' + d.items + '/' + d.total + ' (' + pct + '%)' + batchInfo + '</span>';
       }
       const statusEl = document.getElementById('fa-status');
       if (d.total > 0) {
         const pct2 = Math.round(d.items / d.total * 100);
-        const bInfo = d.total_batches > 1 ? '  batch ' + d.batch + '/' + d.total_batches + ' (' + (d.batch_size||1) + ' concurrent)' : '';
-        statusEl.textContent = d.key + ' — ' + d.items + '/' + d.total + ' (' + pct2 + '%)' + bInfo;
+        const elapsed = S._fetchAllStart ? Math.round((Date.now() - S._fetchAllStart) / 1000) : 0;
+        const cfgRate = parseInt(localStorage.getItem('tg-cfg-reads')) || 60;
+        const parts = [d.key + ' — ' + d.items + '/' + d.total + ' (' + pct2 + '%)'];
+        if (d.total_batches > 1) parts.push('batch ' + d.batch + '/' + d.total_batches);
+        if (d.batch_size > 1) parts.push(d.batch_size + ' concurrent');
+        if (d.requests) parts.push(d.requests + ' req');
+        parts.push(elapsed + 's');
+        parts.push(cfgRate + ' reads/min');
+        statusEl.textContent = parts.join(' · ');
       }
     }
 
     if (d.type === 'entity_throttled') {
-      document.getElementById('fa-status').innerHTML = '<span style="color:var(--warn)">&#9888; Rate limited on ' + esc(d.key) + ' — ' + (d.failed||1) + ' retrying, waiting ' + d.retry_after + 's</span>';
+      const statusEl = document.getElementById('fa-status');
+      const existing = statusEl.textContent;
+      statusEl.innerHTML = existing + '<br><span style="color:var(--warn)">&#9888; Rate limited — ' + (d.failed||1) + ' retrying, waiting ' + d.retry_after + 's</span>';
     }
 
     if (d.type === 'entity_complete') {
