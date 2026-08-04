@@ -570,12 +570,28 @@ async def import_upload(file: UploadFile = File(...)):
     content = await file.read()
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as zf:
-            if "manifest.json" not in zf.namelist():
+            names = [n for n in zf.namelist() if not n.startswith("__MACOSX") and not n.startswith(".")]
+            manifest_name = None
+            prefix = ""
+            for n in names:
+                if n.endswith("manifest.json"):
+                    manifest_name = n
+                    prefix = n.replace("manifest.json", "")
+                    break
+            if not manifest_name:
                 return JSONResponse({"error": "Invalid export — missing manifest.json"}, status_code=400)
-            parsed: dict[str, Any] = {"manifest": json.loads(zf.read("manifest.json"))}
-            for name in zf.namelist():
-                if name != "manifest.json":
-                    parsed[name.replace(".json", "")] = json.loads(zf.read(name))
+            parsed: dict[str, Any] = {"manifest": json.loads(zf.read(manifest_name))}
+            for name in names:
+                if name == manifest_name or name.endswith("/"):
+                    continue
+                key = name
+                if prefix:
+                    key = name[len(prefix):]
+                key = key.replace(".json", "")
+                try:
+                    parsed[key] = json.loads(zf.read(name))
+                except (json.JSONDecodeError, KeyError):
+                    pass
     except zipfile.BadZipFile:
         return JSONResponse({"error": "Invalid ZIP file"}, status_code=400)
     except json.JSONDecodeError as exc:
@@ -649,6 +665,81 @@ async def import_diff(body: dict):
                    "unchanged": total("unchanged"), "changed": total("changed")}}
     _uploads[file_id]["_diff"] = diff_result
     return diff_result
+
+
+@app.get("/api/import-diff-stream")
+async def import_diff_stream(file_id: str = Query(...), session: str = Query(...)):
+    return StreamingResponse(
+        _diff_stream_gen(file_id, session), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+async def _diff_stream_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
+    data = _uploads.get(file_id)
+    if not data:
+        yield _sse({"type": "error", "message": "Upload not found"})
+        return
+
+    client = _make_client(session)
+    result: dict[str, Any] = {}
+    importable_entities = [e for e in EXPORT_REGISTRY if e.importable and e.key in data]
+
+    yield _sse({"type": "start", "total_entities": len(importable_entities)})
+
+    for entity in importable_entities:
+        source_nodes = data[entity.key]
+        if not isinstance(source_nodes, list) or not source_nodes:
+            continue
+
+        yield _sse({"type": "entity_start", "key": entity.key, "label": entity.label})
+
+        try:
+            target_nodes = await asyncio.to_thread(
+                _paginate, client, session, entity.query, entity.data_key)
+        except Exception:
+            target_nodes = []
+
+        match_key = "email" if "email" in source_nodes[0] else "name"
+        target_map = {n.get(match_key): n for n in target_nodes if n.get(match_key)}
+        new_items, unchanged, changed = [], [], []
+
+        for sn in source_nodes:
+            mk = sn.get(match_key)
+            if not mk:
+                continue
+            if entity.key == "groups" and sn.get("type") in ("SYSTEM", "SYNCED"):
+                continue
+            if entity.key == "users" and sn.get("state") == "DISABLED":
+                continue
+            if mk not in target_map:
+                new_items.append({"match": mk, "source_id": sn.get("id")})
+            else:
+                tn = target_map[mk]
+                sf, tf = _flatten_node(sn), _flatten_node(tn)
+                diffs = []
+                for k in sf:
+                    if isinstance(sf[k], (int, float)) or k == match_key:
+                        continue
+                    if sf.get(k) != tf.get(k):
+                        diffs.append({"field": k, "source": sf[k], "target": tf[k]})
+                if diffs:
+                    changed.append({"match": mk, "source_id": sn.get("id"),
+                                    "target_id": tn.get("id"), "diffs": diffs, "action": "skip"})
+                else:
+                    unchanged.append({"match": mk, "source_id": sn.get("id"), "target_id": tn.get("id")})
+
+        if new_items or unchanged or changed:
+            result[entity.key] = {"label": entity.label, "new": new_items,
+                                  "unchanged": unchanged, "changed": changed}
+
+        yield _sse({"type": "entity_done", "key": entity.key, "label": entity.label,
+                    "new": len(new_items), "unchanged": len(unchanged), "changed": len(changed)})
+
+    total_fn = lambda cat: sum(len(v[cat]) for v in result.values())
+    diff_result = {"entities": result, "summary": {"new": total_fn("new"),
+                   "unchanged": total_fn("unchanged"), "changed": total_fn("changed")}}
+    _uploads[file_id]["_diff"] = diff_result
+    yield _sse({"type": "complete", "summary": diff_result["summary"]})
 
 
 @app.post("/api/import/actions")
@@ -3835,13 +3926,40 @@ async function upFile(file) {
     S.impFid = d.file_id; S.impManifest = d.manifest;
     document.getElementById('imp-drop').style.display = 'none';
     const step = document.getElementById('imp-step'); step.style.display = 'block';
-    step.innerHTML = '<div class="erow"><span class="eicon a">&#9673;</span><span class="ename">Comparing with target tenant...</span></div>';
-    const dr = await fetch('/api/import/diff', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_id: S.impFid, session: S.session }) });
-    const dd = await dr.json();
-    if (!dr.ok) { toast(dd.error || 'Diff failed'); return; }
-    S.impDiff = dd;
-    showDiffReview(dd);
+    step.innerHTML = '<div style="font-family:var(--mono);font-size:12px">'
+      + '<div id="diff-progress"></div>'
+      + '<div id="diff-status" style="margin-top:var(--sp-2);color:var(--dim);font-size:11px">Connecting...</div></div>';
+
+    const es = new EventSource('/api/import-diff-stream?file_id=' + encodeURIComponent(S.impFid) + '&session=' + encodeURIComponent(S.session));
+    es.onmessage = function(ev) {
+      const d = JSON.parse(ev.data);
+      const prog = document.getElementById('diff-progress');
+      if (d.type === 'entity_start') {
+        prog.innerHTML += '<div id="diff-' + d.key + '" style="padding:4px 0;border-bottom:1px solid rgba(128,128,128,.1)">'
+          + '<span style="color:var(--accent)">&#8635;</span> Comparing ' + esc(d.label) + '...</div>';
+        document.getElementById('diff-status').textContent = 'Comparing ' + d.label + '...';
+      }
+      if (d.type === 'entity_done') {
+        const row = document.getElementById('diff-' + d.key);
+        if (row) {
+          const parts = [];
+          if (d.new > 0) parts.push('<span style="color:var(--accent)">' + d.new + ' new</span>');
+          if (d.changed > 0) parts.push('<span style="color:var(--warn)">' + d.changed + ' changed</span>');
+          parts.push('<span style="color:var(--dim)">' + d.unchanged + ' unchanged</span>');
+          row.innerHTML = '<span style="color:var(--accent)">&#10003;</span> ' + esc(d.label) + ' — ' + parts.join(', ');
+        }
+      }
+      if (d.type === 'complete') {
+        es.close();
+        document.getElementById('diff-status').textContent = '';
+        // Fetch the full diff result for the review UI
+        fetch('/api/import/diff', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ file_id: S.impFid, session: S.session }) })
+          .then(r => r.json()).then(dd => { S.impDiff = dd; showDiffReview(dd); });
+      }
+      if (d.type === 'error') { es.close(); toast(d.message || 'Diff failed'); }
+    };
+    es.onerror = function() { es.close(); toast('Diff stream failed'); };
   } catch (e) { toast(e.message); }
 }
 
@@ -3876,9 +3994,16 @@ function showDiffReview(dd) {
   step.innerHTML = h;
   document.getElementById('modal-acts').innerHTML = '';
   const cancel = document.createElement('button'); cancel.className = 'btn btn-s'; cancel.textContent = 'Cancel'; cancel.onclick = closeModal;
-  const apply = document.createElement('button'); apply.className = 'btn btn-p'; apply.textContent = 'Apply Import'; apply.onclick = applyImport;
   document.getElementById('modal-acts').appendChild(cancel);
-  document.getElementById('modal-acts').appendChild(apply);
+  if (s.new + s.changed > 0) {
+    const apply = document.createElement('button'); apply.className = 'btn btn-p'; apply.textContent = 'Apply Import'; apply.onclick = applyImport;
+    document.getElementById('modal-acts').appendChild(apply);
+  } else {
+    const done = document.createElement('span');
+    done.style.cssText = 'color:var(--accent);font-size:12px;font-family:var(--mono);margin-left:var(--sp-3)';
+    done.textContent = 'All entities match — nothing to import';
+    document.getElementById('modal-acts').appendChild(done);
+  }
 }
 
 async function applyImport() {
