@@ -1,0 +1,14 @@
+services:
+  tgcli-web:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - TWINGATE_API_KEY=${TWINGATE_API_KEY:-}
+      - TWINGATE_TENANT=${TWINGATE_TENANT:-}
+      - TWINGATE_HOSTNAME=${TWINGATE_HOSTNAME:-twingate.com}
+    volumes:
+      - tgcli-data:/root/.local/share/python_keyring
+
+volumes:
+  tgcli-data:

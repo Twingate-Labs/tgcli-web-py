@@ -4,12 +4,39 @@ Web UI for the [Twingate CLI](https://github.com/Twingate-Solutions/Twingate-CLI
 
 ## Quick Start
 
+### Docker (recommended)
+
 ```bash
-pip install tgcli-web-py
+docker run -p 8080:8080 \
+  -e TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx \
+  -e TWINGATE_TENANT=acme \
+  ghcr.io/twingate-solutions/tgcli-web
+```
+
+Or build locally:
+
+```bash
+git clone https://github.com/Twingate-Solutions/tgcli-web-py.git
+cd tgcli-web-py
+docker compose up
+```
+
+### pip
+
+```bash
+pip install git+https://github.com/Twingate-Solutions/tgcli-web-py.git
 tgcli-web serve
 ```
 
 Opens at [http://127.0.0.1:8080](http://127.0.0.1:8080).
+
+### Environment Variables
+
+| Variable | Required | Description |
+|---|---|---|
+| `TWINGATE_API_KEY` | No | API key — auto-creates a session on startup |
+| `TWINGATE_TENANT` | No | Tenant name (e.g., `acme` for `acme.twingate.com`) |
+| `TWINGATE_HOSTNAME` | No | Custom hostname (default: `twingate.com`) |
 
 ## Features
 

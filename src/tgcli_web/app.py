@@ -338,6 +338,21 @@ def _phase_actions(data: dict, entity_key: str) -> tuple:
 app = FastAPI(title="Twingate Export/Import", docs_url=None, redoc_url=None)
 
 
+@app.on_event("startup")
+async def _auto_configure():
+    """Auto-create a session from env vars (for Docker / headless deployments)."""
+    import os
+    api_key = os.environ.get("TWINGATE_API_KEY")
+    tenant = os.environ.get("TWINGATE_TENANT")
+    hostname = os.environ.get("TWINGATE_HOSTNAME", "twingate.com")
+    if api_key and tenant:
+        try:
+            SessionManager.store("default", tenant, api_key, hostname=hostname)
+            logger.info("Auto-configured session 'default' for tenant '%s'", tenant)
+        except Exception as exc:
+            logger.warning("Failed to auto-configure session: %s", exc)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return HTMLResponse(HTML_CONTENT)
@@ -899,8 +914,11 @@ async def run_update():
     import subprocess
     try:
         result = await asyncio.to_thread(
-            subprocess.run, ["pip", "install", "--upgrade", "tgcli", "tgcli-web-py"],
-            capture_output=True, text=True, timeout=120)
+            subprocess.run, [
+                "pip", "install", "--upgrade",
+                "git+https://github.com/Twingate-Solutions/tgcli-web-py.git",
+                "git+https://github.com/Twingate-Labs/Twingate-CLI.git@feature/web-ui-support",
+            ], capture_output=True, text=True, timeout=120)
         return {"ok": result.returncode == 0, "output": result.stdout[-500:] if result.stdout else "",
                 "error": result.stderr[-500:] if result.stderr else ""}
     except Exception as exc:
