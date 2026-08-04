@@ -22,33 +22,42 @@ Open [http://localhost:8080](http://localhost:8080) — you're already logged in
 
 Your **tenant name** is the subdomain of your Twingate URL (e.g., for `acme.twingate.com`, use `acme`).
 
-> **Persist sessions across restarts:**
-> ```bash
-> docker run -p 8080:8080 \
->   -e TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx \
->   -e TWINGATE_TENANT=acme \
->   -v tgcli-data:/root/.local/share/python_keyring \
->   ghcr.io/twingate-solutions/tgcli-web
-> ```
+#### Docker Compose
 
-<details>
-<summary><strong>Build from source (instead of pulling the image)</strong></summary>
+Create a `.env` file with your credentials:
 
 ```bash
-git clone https://github.com/Twingate-Solutions/tgcli-web-py.git
-cd tgcli-web-py
-
-# Option A: docker compose (reads .env file for credentials)
-echo "TWINGATE_API_KEY=tgp_xxx" > .env
-echo "TWINGATE_TENANT=acme" >> .env
-docker compose up
-
-# Option B: docker build + run
-docker build -t tgcli-web .
-docker run -p 8080:8080 -e TWINGATE_API_KEY=tgp_xxx -e TWINGATE_TENANT=acme tgcli-web
+TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx
+TWINGATE_TENANT=acme
 ```
 
-</details>
+Then run:
+
+```bash
+docker compose up -d
+```
+
+This uses the included `docker-compose.yml` which handles port mapping, env vars, and persistent storage automatically.
+
+```yaml
+# docker-compose.yml (included in repo)
+services:
+  tgcli-web:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - TWINGATE_API_KEY=${TWINGATE_API_KEY}
+      - TWINGATE_TENANT=${TWINGATE_TENANT}
+      - TWINGATE_HOSTNAME=${TWINGATE_HOSTNAME:-twingate.com}
+    volumes:
+      - tgcli-data:/root/.local/share/python_keyring
+
+volumes:
+  tgcli-data:
+```
+
+> **Tip:** Sessions persist across restarts via the `tgcli-data` volume. To start fresh, run `docker compose down -v`.
 
 ---
 
