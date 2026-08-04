@@ -1078,9 +1078,19 @@ async def webui_pull():
 
 @app.post("/api/restart")
 async def restart_server():
-    import os, signal
-    os.kill(os.getpid(), signal.SIGTERM)
-    return {"ok": True}
+    import sys, os, subprocess
+    script = os.path.join(os.path.dirname(sys.executable), "tgcli-web")
+
+    async def _do_restart():
+        await asyncio.sleep(0.5)
+        subprocess.Popen(
+            [script, "serve", "--port", str(_server_port), "--host", str(_server_host)],
+            start_new_session=True,
+        )
+        os._exit(0)
+
+    asyncio.create_task(_do_restart())
+    return {"ok": True, "message": "Restarting..."}
 
 
 _request_config: dict[str, dict[str, int]] = {}
@@ -3381,8 +3391,19 @@ async function restartServer() {
   if (!confirm('Restart the server? The page will reload.')) return;
   try {
     await fetch('/api/restart', { method: 'POST' });
-    toast('Server restarting...', 'success');
-    setTimeout(() => location.reload(), 3000);
+    toast('Restarting — waiting for server...', 'success');
+    closeModal();
+    showBanner('Restarting server...');
+    let attempts = 0;
+    const poll = setInterval(async () => {
+      attempts++;
+      updateBanner('Restarting server... ' + (attempts * 2) + 's');
+      try {
+        const r = await fetch('/api/capabilities', { signal: AbortSignal.timeout(2000) });
+        if (r.ok) { clearInterval(poll); hideBanner(); location.reload(); }
+      } catch(e) {}
+      if (attempts > 30) { clearInterval(poll); hideBanner(); toast('Server did not restart within 60s. Check terminal.', 'error'); }
+    }, 2000);
   } catch(e) { toast('Restart failed: ' + e.message, 'error'); }
 }
 
@@ -3933,7 +3954,14 @@ function showImpDone(d) {
 # Entry point
 # ---------------------------------------------------------------------------
 
+_server_host = "127.0.0.1"
+_server_port = 8080
+
+
 def start_server(host: str = "127.0.0.1", port: int = 8080) -> None:
+    global _server_host, _server_port
+    _server_host = host
+    _server_port = port
     import uvicorn
     print(f"\n  tgcli-web-py")
     print(f"  \u2192 http://{host}:{port}\n")
