@@ -237,6 +237,17 @@ def _nodes(pages: list[list[dict]]) -> list[dict]:
     return [edge["node"] for page in pages for edge in page]
 
 
+def _paginate(client: TwingateClient, session: str, query: str, data_key: str) -> list[dict]:
+    """Parallel paginate using session config."""
+    cfg = _request_config.get(session, {})
+    return client.paginate_parallel(
+        query, data_key,
+        reads_per_min=cfg.get("reads_per_min", 60),
+        max_concurrent=cfg.get("max_concurrent", 10),
+        page_size=cfg.get("page_size", 50),
+    )
+
+
 def _sse(data: dict) -> str:
     return f"data: {json.dumps(data)}\n\n"
 
@@ -421,9 +432,8 @@ async def browse_entity(entity_key: str, session: str = Query(...)):
                 node = result.get("data", {}).get(entity.data_key, {})
                 raw = [node] if node else []
         else:
-            pages = await asyncio.to_thread(
-                client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
-            raw = _nodes(pages)
+            raw = await asyncio.to_thread(
+                _paginate, client, session, entity.query, entity.data_key)
     except (TwingateAuthError, TwingateAPIError, Exception) as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
     if entity.singleton:
@@ -585,9 +595,8 @@ async def import_diff(body: dict):
         if not isinstance(source_nodes, list) or not source_nodes:
             continue
         try:
-            target_pages = await asyncio.to_thread(
-                client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
-            target_nodes = _nodes(target_pages)
+            target_nodes = await asyncio.to_thread(
+                _paginate, client, session, entity.query, entity.data_key)
         except Exception:
             target_nodes = []
         match_key = "email" if "email" in source_nodes[0] else "name"
@@ -785,9 +794,8 @@ async def global_search(q: str = Query(...), session: str = Query(...)):
         if not entity.paginated:
             continue
         try:
-            pages = await asyncio.to_thread(
-                client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
-            nodes = _nodes(pages)
+            nodes = await asyncio.to_thread(
+                _paginate, client, session, entity.query, entity.data_key)
             flat = [_flatten_node(n) for n in nodes]
             matches = [r for r in flat if any(term in str(v).lower() for v in r.values() if v is not None)]
             if matches:
@@ -803,9 +811,8 @@ async def global_search(q: str = Query(...), session: str = Query(...)):
 async def rel_user_network(session: str = Query(...)):
     client = _make_client(session)
     try:
-        pages = await asyncio.to_thread(
-            client.paginate, map_q.LIST_USER_RN_MAPPINGS, lambda c: {"cursor": c}, "users")
-        users = _nodes(pages)
+        users = await asyncio.to_thread(
+            _paginate, client, session, map_q.LIST_USER_RN_MAPPINGS, "users")
     except (TwingateAuthError, TwingateAPIError, Exception) as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
     rows: list[dict] = []
@@ -832,9 +839,8 @@ async def rel_user_network(session: str = Query(...)):
 async def rel_user_resource(session: str = Query(...), email: str = Query("")):
     client = _make_client(session)
     try:
-        pages = await asyncio.to_thread(
-            client.paginate, map_q.LIST_USER_RN_MAPPINGS, lambda c: {"cursor": c}, "users")
-        users = _nodes(pages)
+        users = await asyncio.to_thread(
+            _paginate, client, session, map_q.LIST_USER_RN_MAPPINGS, "users")
     except (TwingateAuthError, TwingateAPIError, Exception) as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
     rows: list[dict] = []
@@ -861,12 +867,10 @@ async def rel_user_resource(session: str = Query(...), email: str = Query("")):
 async def rel_resource_connectivity(session: str = Query(...)):
     client = _make_client(session)
     try:
-        conn_pages = await asyncio.to_thread(
-            client.paginate, conn_q.LIST_CONNECTORS, lambda c: {"cursor": c}, "connectors")
-        connectors = _nodes(conn_pages)
-        res_pages = await asyncio.to_thread(
-            client.paginate, res_q.LIST_RESOURCES, lambda c: {"cursor": c}, "resources")
-        resources = _nodes(res_pages)
+        connectors = await asyncio.to_thread(
+            _paginate, client, session, conn_q.LIST_CONNECTORS, "connectors")
+        resources = await asyncio.to_thread(
+            _paginate, client, session, res_q.LIST_RESOURCES, "resources")
     except (TwingateAuthError, TwingateAPIError, Exception) as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
     net_alive: dict[str, list[str]] = {}
@@ -1259,9 +1263,8 @@ async def _export_gen(session: str) -> AsyncGenerator[str, None]:
         yield _sse({"type": "progress", "entity": entity.key, "label": entity.label, "status": "exporting"})
         try:
             if entity.paginated:
-                pages = await asyncio.to_thread(
-                    client.paginate, entity.query, lambda c: {"cursor": c}, entity.data_key)
-                nodes = _nodes(pages)
+                nodes = await asyncio.to_thread(
+                    _paginate, client, session, entity.query, entity.data_key)
             else:
                 result = await asyncio.to_thread(client.execute, entity.query, None)
                 nodes = result.get("data", {}).get(entity.data_key, {})
@@ -1332,8 +1335,8 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
     yield _sse({"type": "phase", "phase": "policies", "label": "Mapping Security Policies", "status": "started"})
     default_policy_id = None
     try:
-        target_pols = _nodes(await asyncio.to_thread(
-            client.paginate, pol_q.LIST_POLICIES, lambda c: {"cursor": c}, "securityPolicies"))
+        target_pols = await asyncio.to_thread(
+            _paginate, client, session, pol_q.LIST_POLICIES, "securityPolicies")
         pol_by_name = {p["name"]: p["id"] for p in target_pols}
         default_policy_id = target_pols[0]["id"] if target_pols else None
         for sp in data.get("security_policies", []):
@@ -1354,8 +1357,8 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
     yield _sse({"type": "phase", "phase": "remote_networks", "label": "Remote Networks", "status": "started", "total": len(networks)})
     cr = sk = er = 0
     try:
-        existing = {n["name"]: n["id"] for n in _nodes(await asyncio.to_thread(
-            client.paginate, net_q.LIST_NETWORKS, lambda c: {"cursor": c}, "remoteNetworks"))}
+        existing = {n["name"]: n["id"] for n in await asyncio.to_thread(
+            _paginate, client, session, net_q.LIST_NETWORKS, "remoteNetworks")}
     except Exception:
         existing = {}
 
@@ -1435,8 +1438,8 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
     yield _sse({"type": "phase", "phase": "groups", "label": "Groups", "status": "started", "total": len(groups)})
     cr = sk = er = 0
     try:
-        existing_grps = {g["name"]: g["id"] for g in _nodes(await asyncio.to_thread(
-            client.paginate, grp_q.LIST_GROUPS, lambda c: {"cursor": c}, "groups"))}
+        existing_grps = {g["name"]: g["id"] for g in await asyncio.to_thread(
+            _paginate, client, session, grp_q.LIST_GROUPS, "groups")}
     except Exception:
         existing_grps = {}
 
@@ -1603,8 +1606,8 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
     yield _sse({"type": "phase", "phase": "users", "label": "Users", "status": "started", "total": len(users)})
     cr = sk = er = 0
     try:
-        existing_users = {u["email"]: u["id"] for u in _nodes(await asyncio.to_thread(
-            client.paginate, usr_q.LIST_USERS, lambda c: {"cursor": c}, "users"))}
+        existing_users = {u["email"]: u["id"] for u in await asyncio.to_thread(
+            _paginate, client, session, usr_q.LIST_USERS, "users")}
     except Exception:
         existing_users = {}
 
@@ -2052,6 +2055,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
     </div>
     <div class="panel" id="health-panel" style="display:none"><div class="health-grid" id="health-grid"></div></div>
     <div class="bulk-bar">
+      <button class="btn btn-p" onclick="fetchAllEntities()">Fetch All</button>
       <button class="btn btn-p" onclick="openExportModal()">Export All to ZIP</button>
       <button class="btn btn-s" id="import-btn" onclick="openImportModal()">Import from ZIP</button>
     </div>
@@ -2096,8 +2100,8 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 <div class="toast-container" id="toast-container"></div>
 
 <!-- Modal (reused for export, import, confirm) -->
-<div class="modal" id="modal" role="dialog" aria-modal="true">
-  <div class="modal-box" id="modal-box">
+<div class="modal" id="modal" role="dialog" aria-modal="true" onclick="closeModal()">
+  <div class="modal-box" id="modal-box" onclick="event.stopPropagation()">
     <h3 id="modal-title"></h3>
     <div class="modal-body" id="modal-body"></div>
     <div class="modal-acts" id="modal-acts"></div>
@@ -2579,6 +2583,8 @@ function cacheClear(entity) { localStorage.removeItem(cacheKey(entity)); }
 function clearAllCache() {
   Object.keys(localStorage).filter(k => k.startsWith('tg-browse-')).forEach(k => localStorage.removeItem(k));
   S.browseCache = {}; S.browseRaw = {};
+  document.querySelectorAll('.entity-pill .badge').forEach(b => { b.textContent = ''; b.style.opacity = '.4'; });
+  renderHealthEmpty();
   toast('Cache cleared', 'success');
 }
 function relativeTime(ms) {
@@ -2913,9 +2919,7 @@ function renderHealthEmpty() {
     + '</div>'
     + '<div class="health-card"><div class="health-cat">Internet Security</div>'
     + '<div class="health-row"><span class="hr-label">DNS Profiles</span><span class="hr-stats">' + v('dns_profiles', []) + '</span></div>'
-    + '<div style="margin-top:var(--sp-3)">'
-    + '<button class="btn btn-p btn-xs" onclick="fetchAllEntities()">Fetch All Entities</button>'
-    + '</div></div>';
+    + '</div>';
   document.getElementById('health-panel').style.display = 'block';
 }
 
@@ -3023,7 +3027,7 @@ function renderHealth(d) {
     + '<div class="health-card"><div class="health-cat">Internet Security</div>'
     + row('DNS Profiles', s(d.dns_profiles?.total||0, 'dim') + ' total')
     + '</div>'
-    + '<div style="text-align:center;padding:var(--sp-3) 0"><button class="btn btn-s btn-xs" onclick="fetchAllEntities()">Refresh All Entities</button></div>';
+    + '';
   document.getElementById('health-panel').style.display = 'block';
 }
 
@@ -3497,9 +3501,12 @@ function startFetchAll() {
 
     if (d.type === 'all_complete') {
       es.close(); _fetchAllES = null;
-      document.getElementById('fa-status').innerHTML = '<span style="color:var(--accent)">Complete</span>';
+      const elapsed = S._fetchAllStart ? Math.round((Date.now() - S._fetchAllStart) / 1000) : 0;
+      document.getElementById('fa-status').innerHTML = '<span style="color:var(--accent)">Complete — ' + elapsed + 's</span>';
       document.getElementById('fa-pause-btn').style.display = 'none';
       document.querySelectorAll('.fa-cb').forEach(c => c.disabled = false);
+      const acts = document.querySelector('.modal-acts');
+      if (acts) acts.innerHTML = '<button class="btn btn-p" onclick="closeModal()">Close</button>';
       const built = buildHealthFromBrowseCache();
       if (built) { renderHealth(built); updatePillsFromHealth(built); cacheSet('_health', built); }
     }
