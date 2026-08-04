@@ -1365,6 +1365,15 @@ async def _export_gen(session: str) -> AsyncGenerator[str, None]:
             if entity.paginated:
                 nodes = await asyncio.to_thread(
                     _paginate, client, session, entity.query, entity.data_key)
+            elif entity.singleton and entity.key == "dns_security":
+                list_result = await asyncio.to_thread(client.execute, dns_q.LIST_DNS_PROFILES, None)
+                profiles = list_result.get("data", {}).get("dnsFilteringProfiles", [])
+                nodes = []
+                for prof in profiles:
+                    detail = await asyncio.to_thread(client.execute, entity.query, {"id": prof["id"]})
+                    node = detail.get("data", {}).get(entity.data_key, {})
+                    if node:
+                        nodes.append(node)
             else:
                 result = await asyncio.to_thread(client.execute, entity.query, None)
                 nodes = result.get("data", {}).get(entity.data_key, {})
