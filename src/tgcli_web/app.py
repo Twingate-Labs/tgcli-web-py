@@ -993,6 +993,78 @@ async def cli_pull():
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
+@app.get("/api/webui-info")
+async def webui_info():
+    import importlib.metadata, subprocess, pathlib
+    info: dict[str, Any] = {"version": "unknown", "editable": False, "source": "", "branch": "", "branches": []}
+    try:
+        info["version"] = importlib.metadata.version("tgcli-web-py")
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("tgcli_web")
+        if spec and spec.origin:
+            src = str(pathlib.Path(spec.origin).parent.parent.parent)
+            info["source"] = src
+            info["editable"] = "site-packages" not in src
+            if info["editable"]:
+                try:
+                    info["branch"] = (await asyncio.to_thread(
+                        subprocess.run, ["git", "-C", src, "rev-parse", "--abbrev-ref", "HEAD"],
+                        capture_output=True, text=True, timeout=5)).stdout.strip()
+                    info["branches"] = [b.strip() for b in (await asyncio.to_thread(
+                        subprocess.run, ["git", "-C", src, "branch", "--format=%(refname:short)"],
+                        capture_output=True, text=True, timeout=5)).stdout.strip().split("\n") if b.strip()]
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return info
+
+
+@app.post("/api/webui/switch-branch")
+async def webui_switch_branch(body: dict):
+    import subprocess
+    branch = body.get("branch", "").strip()
+    if not branch:
+        return JSONResponse({"error": "Branch name required"}, status_code=400)
+    info = await webui_info()
+    if not info.get("editable") or not info.get("source"):
+        return JSONResponse({"error": "Web UI is not an editable install"}, status_code=400)
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run, ["git", "-C", info["source"], "checkout", branch],
+            capture_output=True, text=True, timeout=15)
+        if result.returncode != 0:
+            return JSONResponse({"error": result.stderr.strip()}, status_code=400)
+        return {"ok": True, "branch": branch, "message": "Restart server to apply changes"}
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+@app.post("/api/webui/pull")
+async def webui_pull():
+    import subprocess
+    info = await webui_info()
+    if not info.get("editable") or not info.get("source"):
+        return JSONResponse({"error": "Web UI is not an editable install"}, status_code=400)
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run, ["git", "-C", info["source"], "pull"],
+            capture_output=True, text=True, timeout=30)
+        return {"ok": result.returncode == 0, "output": result.stdout[-500:], "error": result.stderr[-500:]}
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+@app.post("/api/restart")
+async def restart_server():
+    import os, signal
+    os.kill(os.getpid(), signal.SIGTERM)
+    return {"ok": True}
+
+
 _request_config: dict[str, dict[str, int]] = {}
 
 
@@ -1796,6 +1868,17 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .entity-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .entity-pill.on { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
 .entity-pill .badge { font-family: var(--mono); font-size: 10px; margin-left: 4px; opacity: .6; }
+.entity-pill.loading { animation: pill-pulse 1.5s ease-in-out infinite; }
+@keyframes pill-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }
+
+/* ── Entity Row (shared checklist styling) ────────────────── */
+.entity-row { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid rgba(128,128,128,.1); font-family: var(--mono); font-size: 12px; }
+.entity-row:last-child { border-bottom: none; }
+.entity-row label { display: flex; align-items: center; gap: 8px; cursor: pointer; flex: 1; }
+.entity-row .er-status { font-size: 11px; text-align: right; white-space: nowrap; }
+.er-fresh { color: var(--accent); font-size: 9px; text-transform: uppercase; letter-spacing: .05em; }
+.er-stale { color: var(--warn); font-size: 9px; text-transform: uppercase; letter-spacing: .05em; }
+.er-dim { color: var(--dim); }
 
 /* ── Browse Toolbar ───────────────────────────────────────── */
 .browse-toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--sp-3); padding: 0 2px; gap: var(--sp-2); flex-wrap: wrap; }
@@ -2374,6 +2457,9 @@ async function loadEntity(key) {
   document.getElementById('browse-loading').style.display = 'block';
   const loadStart = Date.now();
   showBanner('Fetching data...');
+  document.querySelectorAll('.entity-pill').forEach(p => p.classList.remove('loading'));
+  const activePill = document.querySelector('.entity-pill[data-key="' + key + '"]');
+  if (activePill) activePill.classList.add('loading');
   const entity = S.caps?.browsable?.find(e => e.key === key);
   const isSingleton = entity?.singleton;
 
@@ -2475,6 +2561,7 @@ async function loadEntity(key) {
       statsEl.style.display = 'block';
     } else if (d.type === 'complete') {
       es.close(); S._browseES = null;
+      document.querySelectorAll('.entity-pill').forEach(p => p.classList.remove('loading'));
       document.getElementById('browse-loading').style.display = 'none';
       const bEl = document.getElementById('fetch-banner');
       bEl.style.borderColor = ''; bEl.style.background = '';
@@ -2487,6 +2574,7 @@ async function loadEntity(key) {
       cacheSet(key, d); showBrowseTable(d); pushUrl();
     } else if (d.type === 'error') {
       es.close(); S._browseES = null;
+      document.querySelectorAll('.entity-pill').forEach(p => p.classList.remove('loading'));
       document.getElementById('browse-loading').style.display = 'none';
       const bEl2 = document.getElementById('fetch-banner');
       bEl2.style.borderColor = ''; bEl2.style.background = '';
@@ -2497,7 +2585,7 @@ async function loadEntity(key) {
       showBrowseError(d.message);
     }
   };
-  es.onerror = () => { es.close(); S._browseES = null; document.getElementById('browse-loading').style.display = 'none'; hideBanner(); showBrowseError('Connection lost during fetch'); };
+  es.onerror = () => { es.close(); S._browseES = null; document.querySelectorAll('.entity-pill').forEach(p => p.classList.remove('loading')); document.getElementById('browse-loading').style.display = 'none'; hideBanner(); showBrowseError('Connection lost during fetch'); };
   }
   startStream('', 0, 0);
 }
@@ -2645,7 +2733,7 @@ function showBrowseTable(d) {
   const tsEl = document.getElementById('browse-ts');
   if (age > getCacheTTL()) {
     tsEl.innerHTML = '<span style="color:var(--warn)">' + relativeTime(age) + ' (stale — click &#8635; to refresh)</span>';
-  } else if (age > 0) { tsEl.textContent = relativeTime(age); }
+  } else if (age > 0) { tsEl.textContent = 'cached ' + relativeTime(age); }
   else { tsEl.textContent = 'just now'; }
   const pill = document.querySelector('.entity-pill[data-key="' + d.entity + '"]');
   if (pill && !d.singleton) {
@@ -3139,10 +3227,11 @@ function toggleReadOnly() {
 
 /* ── Settings Modal ───────────────────────────────────────── */
 async function openSettings() {
-  const [cfg, ver, cli] = await Promise.all([
+  const [cfg, ver, cli, webui] = await Promise.all([
     fetch('/api/config?session=' + encodeURIComponent(S.session || '')).then(r => r.json()),
     fetch('/api/versions').then(r => r.json()).catch(() => ({})),
-    fetch('/api/cli-info').then(r => r.json()).catch(() => ({}))
+    fetch('/api/cli-info').then(r => r.json()).catch(() => ({})),
+    fetch('/api/webui-info').then(r => r.json()).catch(() => ({}))
   ]);
   openModal('Settings', ''
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">API Rate Limits <span style="text-transform:none;letter-spacing:0">(adjust if your account has custom limits)</span></div>'
@@ -3192,6 +3281,23 @@ async function openSettings() {
       + '</div>' : '')
     + '</div>'
     + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
+    + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Web UI</div>'
+    + '<div style="font-family:var(--mono);font-size:11px;margin-bottom:var(--sp-2)">'
+    + '<div>Package: tgcli-web-py <span style="color:var(--accent)">' + esc(webui.version || '?') + '</span></div>'
+    + (webui.editable ? '<div>Source: ' + esc((webui.source || '').split('/').slice(-2).join('/')) + ' (editable)</div>' : '')
+    + (webui.branch ? '<div>Branch: <strong style="color:var(--bright)">' + esc(webui.branch) + '</strong></div>' : '')
+    + '</div>'
+    + (webui.editable && webui.branches?.length ? '<div style="display:flex;gap:var(--sp-2);align-items:center;margin-bottom:var(--sp-2)">'
+      + '<select id="webui-branch-sel" style="background:var(--input);border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius:4px;font-family:var(--mono);font-size:11px">'
+      + webui.branches.map(b => '<option value="' + esc(b) + '"' + (b === webui.branch ? ' selected' : '') + '>' + esc(b) + '</option>').join('')
+      + '</select>'
+      + '<button class="btn btn-s btn-xs" onclick="switchWebuiBranch()">Switch</button>'
+      + '<button class="btn btn-s btn-xs" onclick="pullWebui()">Pull</button>'
+      + '<span id="webui-status" style="font-size:10px;color:var(--dim)"></span>'
+      + '</div>' : '')
+    + '<button class="btn btn-s btn-xs" onclick="restartServer()" style="margin-top:var(--sp-2)">Restart Server</button>'
+    + '</div>'
+    + '<div style="margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--border)">'
     + '<div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:var(--sp-2)">Versions</div>'
     + '<div style="font-family:var(--mono);font-size:12px;display:flex;gap:var(--sp-4);margin-bottom:var(--sp-3)">'
     + '<span>tgcli: <span style="color:var(--accent)">' + esc(ver.tgcli || '?') + '</span></span>'
@@ -3227,6 +3333,39 @@ async function pullCli() {
     if (d.ok) { status.textContent = 'Updated! Restart server.'; status.style.color = 'var(--accent)'; }
     else { status.textContent = d.error || 'Failed'; status.style.color = 'var(--err)'; }
   } catch (e) { status.textContent = e.message; status.style.color = 'var(--err)'; }
+}
+
+async function switchWebuiBranch() {
+  const sel = document.getElementById('webui-branch-sel');
+  const status = document.getElementById('webui-status');
+  if (!sel?.value) return;
+  status.textContent = 'Switching...'; status.style.color = 'var(--dim)';
+  try {
+    const r = await fetch('/api/webui/switch-branch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ branch: sel.value }) });
+    const d = await r.json();
+    status.textContent = d.ok ? 'Switched! Restart to apply.' : (d.error || 'Failed');
+    status.style.color = d.ok ? 'var(--accent)' : 'var(--err)';
+  } catch(e) { status.textContent = e.message; status.style.color = 'var(--err)'; }
+}
+
+async function pullWebui() {
+  const status = document.getElementById('webui-status');
+  status.textContent = 'Pulling...'; status.style.color = 'var(--dim)';
+  try {
+    const r = await fetch('/api/webui/pull', { method: 'POST' });
+    const d = await r.json();
+    status.textContent = d.ok ? 'Pulled! Restart to apply.' : (d.error || 'Pull failed');
+    status.style.color = d.ok ? 'var(--accent)' : 'var(--err)';
+  } catch(e) { status.textContent = e.message; status.style.color = 'var(--err)'; }
+}
+
+async function restartServer() {
+  if (!confirm('Restart the server? The page will reload.')) return;
+  try {
+    await fetch('/api/restart', { method: 'POST' });
+    toast('Server restarting...', 'success');
+    setTimeout(() => location.reload(), 3000);
+  } catch(e) { toast('Restart failed: ' + e.message, 'error'); }
 }
 
 async function checkUpdates() {
@@ -3372,24 +3511,23 @@ function _buildEntityChecklist(title, actionLabel, onAction) {
     let cacheInfo = '';
     if (hasCache) {
       cacheInfo = '<span style="color:var(--bright)">' + count + ' items</span>'
-        + '<span style="color:var(--dim);margin-left:8px">' + ageStr + '</span>';
+        + '<span class="er-dim" style="margin-left:8px">' + ageStr + '</span>';
       if (!stale) {
-        cacheInfo += ' <span style="color:var(--accent);font-size:9px;text-transform:uppercase;letter-spacing:.05em">fresh</span>';
+        cacheInfo += ' <span class="er-fresh">fresh</span>';
       } else {
-        cacheInfo += ' <span style="color:var(--warn);font-size:9px;text-transform:uppercase;letter-spacing:.05em">stale</span>';
+        cacheInfo += ' <span class="er-stale">stale</span>';
       }
     } else {
-      cacheInfo = '<span style="color:var(--dim)">not fetched</span>';
+      cacheInfo = '<span class="er-dim">not fetched</span>';
     }
 
-    h += '<div class="fetch-all-row" id="fa-' + e.key + '" data-key="' + e.key + '" data-stale="' + (stale ? 'true' : 'false') + '" '
-      + 'style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid rgba(128,128,128,.1);font-family:var(--mono);font-size:12px">'
-      + '<label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1">'
+    h += '<div class="entity-row fetch-all-row" id="fa-' + e.key + '" data-key="' + e.key + '" data-stale="' + (stale ? 'true' : 'false') + '">'
+      + '<label>'
       + '<input type="checkbox" class="fa-cb" data-key="' + e.key + '" ' + (stale ? 'checked' : '') + ' style="accent-color:var(--accent)">'
       + '<span class="fa-icon" style="display:inline-block;width:16px;text-align:center;color:var(--dim)">·</span>'
       + '<span>' + esc(e.label) + '</span>'
       + '</label>'
-      + '<span class="fa-count" style="font-size:11px;text-align:right">' + cacheInfo + '</span>'
+      + '<span class="er-status fa-count">' + cacheInfo + '</span>'
       + '</div>';
   });
   h += '</div>'
@@ -3573,36 +3711,23 @@ function dlBlob(content, type, suffix) {
 
 /* ── Full Export (modal) ───────────────────────────────────── */
 function openExportModal() {
-  let body = '<div style="font-size:var(--fs-sm);color:var(--dim);margin-bottom:var(--sp-3)">Data will be fetched fresh from the API for export.</div>';
-  body += '<div id="exp-list">';
-  S.caps.exportable.forEach(e => {
-    const cached = cacheGet(e.key);
-    let cacheInfo = '';
-    if (cached) {
-      const age = Date.now() - cached.fetchedAt;
-      const stale = age > getCacheTTL();
-      cacheInfo = '<span style="font-size:10px;color:' + (stale ? 'var(--warn)' : 'var(--dim)') + ';margin-left:8px">'
-        + (cached.count || '?') + ' items, ' + relativeTime(age) + (stale ? ' (stale)' : '') + '</span>';
-      if (stale) cacheInfo += '<button class="btn btn-s btn-xs" style="margin-left:6px;height:22px;font-size:10px" onclick="refreshForExport(\\'' + e.key + '\\',this)">&#8635;</button>';
-    }
-    body += '<div class="erow" data-e="' + e.key + '"><span class="eicon p">&#9675;</span><span class="ename">' + esc(e.label) + cacheInfo + '</span><span class="ecount">&mdash;</span></div>';
-  });
-  body += '</div><div id="exp-done" style="display:none"></div>';
-  openModal('Export Entire Tenant', body, [
-    { label: 'Cancel', cls: 'btn-s', action: closeModal },
-    { label: 'Start Export', cls: 'btn-p', action: doExport }
-  ]);
+  _buildEntityChecklist('Export Tenant', 'Start Export', startExportFromChecklist);
 }
 
-async function refreshForExport(key, btn) {
-  btn.disabled = true; btn.textContent = '...';
-  try {
-    cacheClear(key); delete S.browseCache[key];
-    const r = await fetch('/api/browse/' + key + '?session=' + encodeURIComponent(S.session));
-    const d = await r.json();
-    if (r.ok) { cacheSet(key, d); S.browseCache[key] = d; toast(d.label + ' refreshed', 'success'); }
-  } catch(e) { toast(e.message); }
-  closeModal(); openExportModal();
+function startExportFromChecklist() {
+  closeModal();
+  _openExportProgress();
+}
+
+function _openExportProgress() {
+  let body = '<div style="font-size:var(--fs-sm);color:var(--dim);margin-bottom:var(--sp-3)">Exporting fresh from API...</div>';
+  body += '<div id="exp-list">';
+  S.caps.exportable.forEach(e => {
+    body += '<div class="erow" data-e="' + e.key + '"><span class="eicon p">&#9675;</span><span class="ename">' + esc(e.label) + '</span><span class="ecount">&mdash;</span></div>';
+  });
+  body += '</div><div id="exp-done" style="display:none"></div>';
+  openModal('Exporting...', body, []);
+  doExport();
 }
 
 function doExport() {
