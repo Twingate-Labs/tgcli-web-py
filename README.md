@@ -1,142 +1,155 @@
 # tgcli-web-py
 
-Web UI for the [Twingate CLI](https://github.com/Twingate-Solutions/Twingate-CLI). Browse, export, and import Twingate tenant configurations through a local web interface.
+Web UI for the [Twingate CLI](https://github.com/Twingate-Labs/Twingate-CLI). Browse, export, and import Twingate tenant configurations through a local web interface.
+
+---
 
 ## Quick Start
 
-### Docker (recommended)
+### Option 1: Docker (recommended — no setup required)
+
+**Prerequisites:** [Docker](https://docs.docker.com/get-docker/) installed and running.
 
 ```bash
+# Pull and run (replace with your API key and tenant name)
 docker run -p 8080:8080 \
   -e TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx \
   -e TWINGATE_TENANT=acme \
   ghcr.io/twingate-solutions/tgcli-web
 ```
 
-Or build locally:
+Open [http://localhost:8080](http://localhost:8080) — you're already logged in and ready to browse.
+
+Your **tenant name** is the subdomain of your Twingate URL (e.g., for `acme.twingate.com`, use `acme`).
+
+> **Persist sessions across restarts:**
+> ```bash
+> docker run -p 8080:8080 \
+>   -e TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx \
+>   -e TWINGATE_TENANT=acme \
+>   -v tgcli-data:/root/.local/share/python_keyring \
+>   ghcr.io/twingate-solutions/tgcli-web
+> ```
+
+<details>
+<summary><strong>Build from source (instead of pulling the image)</strong></summary>
 
 ```bash
 git clone https://github.com/Twingate-Solutions/tgcli-web-py.git
 cd tgcli-web-py
+
+# Option A: docker compose (reads .env file for credentials)
+echo "TWINGATE_API_KEY=tgp_xxx" > .env
+echo "TWINGATE_TENANT=acme" >> .env
 docker compose up
+
+# Option B: docker build + run
+docker build -t tgcli-web .
+docker run -p 8080:8080 -e TWINGATE_API_KEY=tgp_xxx -e TWINGATE_TENANT=acme tgcli-web
 ```
 
-### pip
+</details>
+
+---
+
+### Option 2: pip install (requires Python 3.9+)
 
 ```bash
 pip install git+https://github.com/Twingate-Solutions/tgcli-web-py.git
+```
+
+This automatically installs the Twingate CLI as a dependency — no separate install needed.
+
+```bash
 tgcli-web serve
 ```
 
-Opens at [http://127.0.0.1:8080](http://127.0.0.1:8080).
+Open [http://localhost:8080](http://localhost:8080), enter your tenant name and API key, and start browsing.
 
-### Environment Variables
+> **Custom port/host:**
+> ```bash
+> tgcli-web serve --port 3000 --host 0.0.0.0
+> ```
 
-| Variable | Required | Description |
-|---|---|---|
-| `TWINGATE_API_KEY` | No | API key — auto-creates a session on startup |
-| `TWINGATE_TENANT` | No | Tenant name (e.g., `acme` for `acme.twingate.com`) |
-| `TWINGATE_HOSTNAME` | No | Custom hostname (default: `twingate.com`) |
+> **Linux headless / CI environments** may need a keyring backend:
+> ```bash
+> pip install keyrings.alt
+> export PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring
+> ```
+
+---
+
+## Updating
+
+From the web UI: **Settings → Check for Updates → Update Now → Restart Server**
+
+Or from the terminal:
+
+```bash
+pip install --upgrade git+https://github.com/Twingate-Solutions/tgcli-web-py.git
+```
+
+---
+
+## Environment Variables
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `TWINGATE_API_KEY` | No | — | API key. If set with `TWINGATE_TENANT`, auto-creates a session on startup. |
+| `TWINGATE_TENANT` | No | — | Tenant subdomain (e.g., `acme` for `acme.twingate.com`). |
+| `TWINGATE_HOSTNAME` | No | `twingate.com` | Custom hostname for staging or dev environments. |
+
+---
 
 ## Features
 
-- **Browse** — view all 15 entity types in auto-generated data grids with search and column sorting
-- **Per-entity export** — download any entity type as CSV or JSON
-- **Full tenant export** — one-click export of the entire tenant to a ZIP archive
-- **Import with diff review** — upload an export ZIP, compare against the target tenant, review changes before applying
-- **Session management** — save and switch between multiple Twingate tenants
-- **Rate limit controls** — configurable reads/min, writes/min, and retry settings per session
+- **Browse** — view all entity types in auto-generated data grids with search, filter, and column sorting
+- **Fetch All** — bulk-fetch all entities with parallel requests, progress tracking, and 429 rate limit handling
+- **Export** — full tenant export to ZIP with entity selection and cache awareness
+- **Import** — upload a ZIP, diff review against target tenant, selective import with conflict resolution
+- **Health Dashboard** — tenant overview with 7 categories (Network, Team, Devices, Policies, PAM, Access, Internet Security)
+- **Performance** — concurrent offset-based pagination (4x faster than sequential), configurable reads/min and max concurrent
+- **Sessions** — save and switch between multiple Twingate tenants
+- **Self-updating** — check for updates and restart from the Settings panel
 - **Three themes** — dark, light, and accessible (WCAG AAA)
-- **Auto-discovery** — automatically discovers new entity types from the upstream CLI's query modules at startup
+- **Auto-discovery** — new entity types added to the CLI automatically appear in the web UI
 
 ## Supported Entities
 
-All entities are browsable and exportable. Entities with a Create mutation are also importable.
-
-| Entity | Browse | Import | Notes |
+| Entity | Browse | Export | Import |
 |---|---|---|---|
-| Remote Networks | Yes | Yes | |
-| Connectors | Yes | Yes | |
-| Groups | Yes | Yes | |
-| Resources | Yes | Yes | Includes typed SSH/K8s/WebApp resources |
-| Service Accounts | Yes | Yes | |
-| Users | Yes | Yes | |
-| Certificate Authorities | Yes | Yes | SSH and X509 CAs |
-| Gateways | Yes | Yes | |
-| Webhooks | Yes | Yes | |
-| DNS Security | Yes | No | Singleton (per-profile view) |
-| Access Requests | Yes | No | Workflow entity |
-| DLP Policies | Yes | No | Read-only API |
-| Devices | Yes | No | Self-registered |
-| Security Policies | Yes | No | Read-only API |
-| Serial Numbers | Yes | No | Managed via device trust |
+| Remote Networks | ✓ | ✓ | ✓ |
+| Connectors | ✓ | ✓ | ✓ |
+| Groups | ✓ | ✓ | ✓ |
+| Resources | ✓ | ✓ | ✓ |
+| Service Accounts | ✓ | ✓ | ✓ |
+| Users | ✓ | ✓ | ✓ |
+| Certificate Authorities | ✓ | ✓ | ✓ |
+| Gateways | ✓ | ✓ | ✓ |
+| Webhooks | ✓ | ✓ | ✓ |
+| DNS Security | ✓ | ✓ | — |
+| Access Requests | ✓ | ✓ | — |
+| Devices | ✓ | ✓ | — |
+| Security Policies | ✓ | ✓ | — |
+| Serial Numbers | ✓ | ✓ | — |
 
 ## Requirements
 
-- Python 3.9+
-- [tgcli](https://github.com/Twingate-Solutions/Twingate-CLI) (installed automatically as a dependency)
+- **Docker** (recommended) — or Python 3.9+ for pip install
 - A Twingate API key ([generate one](https://docs.twingate.com/docs/api-overview))
-
-## Usage
-
-```bash
-# Start the web UI
-tgcli-web serve
-
-# Custom port and host
-tgcli-web serve --port 3000 --host 0.0.0.0
-
-# Check version
-tgcli-web --version
-```
-
-On first visit, enter your Twingate tenant name and API key. The session is saved to your OS keychain for future use.
-
-## Development
-
-```bash
-git clone git@github.com:Twingate-Solutions/tgcli-web-py.git
-cd tgcli-web-py
-pip install -e .
-tgcli-web serve
-```
-
-## Rate Limiting
-
-Configure via the Settings panel in the web UI, or via the API:
-
-```bash
-# Set reads to 1500/min and writes to 50/min for a session
-curl -X POST http://localhost:8080/api/config \
-  -H "Content-Type: application/json" \
-  -d '{"session":"MySession","reads_per_min":1500,"writes_per_min":50}'
-```
-
-| Setting | Default | Description |
-|---|---|---|
-| `reads_per_min` | 60 | Client-side pacing for browse/export (API read queries) |
-| `writes_per_min` | 20 | Client-side pacing for import (create/update mutations) |
-| `max_retries` | 3 | Retries on HTTP 429 (rate limited) responses |
-| `throttle_wait` | 60 | Default wait (seconds) when API omits `Retry-After` header |
-
-The CLI's built-in 429 retry handles server-side throttling automatically. Client-side pacing prevents hitting the limit in the first place.
-
-## How it works
-
-At startup, `_auto_discover_entities()` scans every `tgcli.queries.*` module for `LIST_*` constants and builds the entity registry automatically. Modules with a `CREATE_*` constant are marked importable. To add a new entity to the web UI, just add a query module to the CLI — no web UI code changes needed.
-
-This package imports directly from `tgcli`'s Python modules (`TwingateClient`, `SessionManager`, GraphQL queries). It does not shell out to the CLI.
 
 ## Architecture
 
 ```
-tgcli (upstream)          tgcli-web-py (this repo)
-├── client/               ├── app.py      ← FastAPI + embedded HTML/CSS/JS
-│   ├── client.py  ←────────── imports TwingateClient
-│   ├── session.py ←────────── imports SessionManager
-│   └── exceptions.py      ├── cli.py      ← Typer CLI (tgcli-web serve)
-├── queries/               └── __init__.py
-│   ├── resources.py ←──────── imports LIST_*, CREATE_* queries
+tgcli (upstream CLI)         tgcli-web-py (this repo)
+├── client/                  ├── app.py      ← FastAPI + embedded HTML/CSS/JS
+│   ├── client.py  ←──────────── TwingateClient (parallel fetch, 429 retry)
+│   ├── session.py ←──────────── SessionManager (keychain storage)
+│   └── exceptions.py       ├── cli.py      ← Typer CLI (tgcli-web serve)
+├── queries/                 └── __init__.py
+│   ├── resources.py ←────────── LIST_*, CREATE_*, HEALTH_* constants
 │   ├── users.py
-│   └── ...
+│   └── ... (16 modules)
 ```
+
+The web UI imports directly from the CLI's Python modules. It does not shell out to the CLI binary. All API logic — queries, pagination, rate limiting, retry — lives in the CLI.

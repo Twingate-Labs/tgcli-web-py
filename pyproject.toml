@@ -20,5 +20,8 @@ dependencies = [
 [project.scripts]
 tgcli-web = "tgcli_web.cli:main"
 
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/tgcli_web"]
