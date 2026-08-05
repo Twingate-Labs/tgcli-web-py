@@ -82,7 +82,7 @@ _ENTITY_OVERRIDES: dict[str, dict] = {
 }
 
 # Modules that are sub-entities or helpers — skip during auto-discovery
-_SKIP_MODULES = {"keys", "mappings", "dnssec", "dlp"}
+_SKIP_MODULES = {"keys", "mappings", "dnssec"}
 
 # Sub-entity LIST constants to skip (they query nested edges, not top-level)
 _SKIP_CONSTANTS = {"LIST_GROUP_USERS", "LIST_GROUP_RESOURCES", "LIST_USER_RN_MAPPINGS"}
@@ -191,7 +191,7 @@ BROWSE_HINTS: dict[str, list[str]] = {
     "devices": ["id", "name", "osName", "user.email", "activeState", "isTrusted", "serialNumber"],
     "networks": ["id", "name", "isActive", "connectors", "resources"],
     "accounts": ["id", "name", "keys", "resources"],
-    "security_policies": ["id", "name", "policyType"],
+    "policies": ["id", "name", "policyType"],
     "serial_numbers": ["id", "serialNumber", "matchedDevices"],
     "cas": ["id", "name", "fingerprint"],
     "gateways": ["id", "address", "remoteNetwork.name"],
