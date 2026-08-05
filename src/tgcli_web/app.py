@@ -40,6 +40,7 @@ from tgcli.queries import networks as net_q
 from tgcli.queries import policies as pol_q
 from tgcli.queries import resources as res_q
 from tgcli.queries import users as usr_q
+from tgcli.queries import webhooks as wh_q
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +75,10 @@ _ENTITY_OVERRIDES: dict[str, dict] = {
     "policies":          {"label": "Security Policies",        "reason": "Read-only API"},
     "devices":           {"reason": "Devices self-register"},
     "serial_numbers":    {"label": "Serial Numbers",           "reason": "Managed via device trust"},
-    "cas":               {"label": "Certificate Authorities"},
+    "cas":               {"label": "Certificate Authorities", "reason": "Requires key material not in export"},
     "access_requests":   {"label": "Access Requests"},
+    "webhooks":          {"import_order": 7},
+    "gateways":          {"import_order": 9},
 }
 
 # Modules that are sub-entities or helpers — skip during auto-discovery
@@ -168,7 +171,7 @@ def _auto_discover_entities() -> list[EntityDef]:
     entries.append(EntityDef(
         key="dns_security", label="DNS Security", query=dns_q.SHOW_DNS_PROFILE,
         data_key="dnsFilteringProfile", paginated=False, singleton=True,
-        reason="Separate config flow",
+        importable=True, import_order=8,
     ))
 
     entries.sort(key=lambda e: (not e.importable, e.import_order, e.label))
@@ -317,18 +320,36 @@ def _auto_columns(rows: list[dict], entity_key: str) -> list[dict]:
     return [{"key": k, "label": _camel_to_title(k)} for k in ordered]
 
 
+def _match_key_for(entity_key: str, nodes: list[dict]) -> str:
+    """Return the field used to match source/target entities."""
+    if entity_key == "gateways":
+        return "address"
+    if entity_key == "serial_numbers":
+        return "serialNumber"
+    if nodes and "email" in nodes[0]:
+        return "email"
+    return "name"
+
+
 def _phase_actions(data: dict, entity_key: str) -> tuple:
-    """Extract skip_ids, rename_ids, and target_id map from stored diff/actions."""
+    """Extract skip/rename/update/delete id sets and source→target id map from stored diff/actions."""
     actions = data.get("_actions", {}).get(entity_key, {})
     skip_ids = {sid for sid, act in actions.items() if act == "skip"}
     rename_ids = {sid for sid, act in actions.items() if act == "add_as_new"}
+    update_ids = {sid for sid, act in actions.items() if act == "update"}
+    delete_ids = {sid for sid, act in actions.items() if act == "delete"}
     diff_ents = data.get("_diff", {}).get("entities", {}).get(entity_key, {})
-    skip_map: dict[str, str] = {}
-    for item in diff_ents.get("changed", []) + diff_ents.get("unchanged", []):
+    id_map: dict[str, str] = {}
+    for item in diff_ents.get("unchanged", []):
         sid = item.get("source_id")
         if sid:
-            skip_map[sid] = item.get("target_id", "")
-    return skip_ids, rename_ids, skip_map
+            skip_ids.add(sid)
+            id_map[sid] = item.get("target_id", "")
+    for item in diff_ents.get("changed", []):
+        sid = item.get("source_id")
+        if sid:
+            id_map[sid] = item.get("target_id", "")
+    return skip_ids, rename_ids, update_ids, delete_ids, id_map
 
 
 # ---------------------------------------------------------------------------
@@ -630,9 +651,10 @@ async def import_diff(body: dict):
                 _paginate, client, session, entity.query, entity.data_key)
         except Exception:
             target_nodes = []
-        match_key = "email" if "email" in source_nodes[0] else "name"
+        match_key = _match_key_for(entity.key, source_nodes)
         target_map = {n.get(match_key): n for n in target_nodes if n.get(match_key)}
-        new_items, unchanged, changed = [], [], []
+        new_items, unchanged, changed, removed = [], [], [], []
+        source_keys: set[str] = set()
         for sn in source_nodes:
             mk = sn.get(match_key)
             if not mk:
@@ -641,6 +663,7 @@ async def import_diff(body: dict):
                 continue
             if entity.key == "users" and sn.get("state") == "DISABLED":
                 continue
+            source_keys.add(mk)
             if mk not in target_map:
                 new_items.append({"match": mk, "source_id": sn.get("id")})
             else:
@@ -657,12 +680,18 @@ async def import_diff(body: dict):
                                     "target_id": tn.get("id"), "diffs": diffs, "action": "skip"})
                 else:
                     unchanged.append({"match": mk, "source_id": sn.get("id"), "target_id": tn.get("id")})
-        if new_items or unchanged or changed:
+        for tk, tn in target_map.items():
+            if tk not in source_keys:
+                if entity.key == "groups" and tn.get("type") in ("SYSTEM", "SYNCED"):
+                    continue
+                removed.append({"match": tk, "target_id": tn.get("id")})
+        if new_items or unchanged or changed or removed:
             result[entity.key] = {"label": entity.label, "new": new_items,
-                                  "unchanged": unchanged, "changed": changed}
-    total = lambda cat: sum(len(v[cat]) for v in result.values())
+                                  "unchanged": unchanged, "changed": changed, "removed": removed}
+    total = lambda cat: sum(len(v.get(cat, [])) for v in result.values())
     diff_result = {"entities": result, "summary": {"new": total("new"),
-                   "unchanged": total("unchanged"), "changed": total("changed")}}
+                   "unchanged": total("unchanged"), "changed": total("changed"),
+                   "removed": total("removed")}}
     _uploads[file_id]["_diff"] = diff_result
     return diff_result
 
@@ -699,11 +728,16 @@ async def _diff_stream_gen(file_id: str, session: str) -> AsyncGenerator[str, No
         except Exception:
             target_nodes = []
 
-        match_key = "email" if "email" in source_nodes[0] else "name"
+        match_key = _match_key_for(entity.key, source_nodes)
         target_map = {n.get(match_key): n for n in target_nodes if n.get(match_key)}
-        new_items, unchanged, changed = [], [], []
+        new_items, unchanged, changed, removed = [], [], [], []
+        source_keys: set[str] = set()
+        n_source = len(source_nodes)
 
-        for sn in source_nodes:
+        for idx, sn in enumerate(source_nodes):
+            if n_source > 100 and idx > 0 and idx % 50 == 0:
+                yield _sse({"type": "entity_progress", "key": entity.key,
+                            "label": entity.label, "current": idx, "total": n_source})
             mk = sn.get(match_key)
             if not mk:
                 continue
@@ -711,6 +745,7 @@ async def _diff_stream_gen(file_id: str, session: str) -> AsyncGenerator[str, No
                 continue
             if entity.key == "users" and sn.get("state") == "DISABLED":
                 continue
+            source_keys.add(mk)
             if mk not in target_map:
                 new_items.append({"match": mk, "source_id": sn.get("id")})
             else:
@@ -728,16 +763,24 @@ async def _diff_stream_gen(file_id: str, session: str) -> AsyncGenerator[str, No
                 else:
                     unchanged.append({"match": mk, "source_id": sn.get("id"), "target_id": tn.get("id")})
 
-        if new_items or unchanged or changed:
+        for tk, tn in target_map.items():
+            if tk not in source_keys:
+                if entity.key == "groups" and tn.get("type") in ("SYSTEM", "SYNCED"):
+                    continue
+                removed.append({"match": tk, "target_id": tn.get("id")})
+
+        if new_items or unchanged or changed or removed:
             result[entity.key] = {"label": entity.label, "new": new_items,
-                                  "unchanged": unchanged, "changed": changed}
+                                  "unchanged": unchanged, "changed": changed, "removed": removed}
 
         yield _sse({"type": "entity_done", "key": entity.key, "label": entity.label,
-                    "new": len(new_items), "unchanged": len(unchanged), "changed": len(changed)})
+                    "new": len(new_items), "unchanged": len(unchanged), "changed": len(changed),
+                    "removed": len(removed)})
 
-    total_fn = lambda cat: sum(len(v[cat]) for v in result.values())
+    total_fn = lambda cat: sum(len(v.get(cat, [])) for v in result.values())
     diff_result = {"entities": result, "summary": {"new": total_fn("new"),
-                   "unchanged": total_fn("unchanged"), "changed": total_fn("changed")}}
+                   "unchanged": total_fn("unchanged"), "changed": total_fn("changed"),
+                   "removed": total_fn("removed")}}
     _uploads[file_id]["_diff"] = diff_result
     yield _sse({"type": "complete", "summary": diff_result["summary"]})
 
@@ -1512,7 +1555,6 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
     tenant = _get_tenant(session)
     source_tenant = data.get("manifest", {}).get("tenant", "unknown")
 
-    # Write pacing: throttle mutations to stay within configured rate limit
     writes_per_min = _request_config.get(session, {}).get("writes_per_min", 20)
     write_min_interval = 60.0 / writes_per_min if writes_per_min > 0 else 3.0
     _last_write = [0.0]
@@ -1523,11 +1565,20 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
             await asyncio.sleep(write_min_interval - (now - _last_write[0]))
         _last_write[0] = _time.time()
 
+    async def _exec(query, variables):
+        await _pace_write()
+        return await asyncio.to_thread(client.execute, query, variables)
+
+    def _source_by_id(entity_list: list[dict]) -> dict[str, dict]:
+        return {e.get("id", ""): e for e in entity_list if e.get("id")}
+
     id_map: dict[str, dict[str, str]] = {
         "remote_networks": {}, "connectors": {}, "groups": {},
         "resources": {}, "service_accounts": {}, "users": {}, "policies": {},
+        "webhooks": {}, "gateways": {}, "dns_security": {},
     }
     summary: dict[str, dict[str, int]] = {}
+    delete_queue: list[tuple[str, str, str, str]] = []
 
     yield _sse({"type": "start", "tenant": tenant, "source": source_tenant})
 
@@ -1555,23 +1606,46 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
     # ── Phase 1: Remote Networks ──────────────────────────────────────
     networks = data.get("remote_networks", [])
     yield _sse({"type": "phase", "phase": "remote_networks", "label": "Remote Networks", "status": "started", "total": len(networks)})
-    cr = sk = er = 0
+    cr = up = sk = er = 0
     try:
         existing = {n["name"]: n["id"] for n in await asyncio.to_thread(
             _paginate, client, session, net_q.LIST_NETWORKS, "remoteNetworks")}
     except Exception:
         existing = {}
 
-    act_skip, act_new, act_map = _phase_actions(data, "remote_networks")
+    act_skip, act_new, act_update, act_delete, act_map = _phase_actions(data, "remote_networks")
+    src_by_id = _source_by_id(networks)
+    for sid, act in act_delete.copy().items():
+        delete_queue.append(("remote_networks", sid, act_map.get(sid, sid), ""))
+    for sid in act_update:
+        tid = act_map.get(sid)
+        src = src_by_id.get(sid)
+        if tid and src:
+            try:
+                res = await _exec(net_q.UPDATE_NETWORK, {
+                    "rnID": tid, "name": src["name"],
+                    "location": src.get("location", "OTHER"),
+                    "isActive": src.get("isActive", True)})
+                if res["data"]["remoteNetworkUpdate"].get("ok"):
+                    id_map["remote_networks"][sid] = tid
+                    up += 1
+                    yield _sse({"type": "item", "phase": "remote_networks", "name": src["name"], "status": "updated"})
+                else:
+                    er += 1
+                    yield _sse({"type": "item", "phase": "remote_networks", "name": src["name"], "status": "error", "message": res["data"]["remoteNetworkUpdate"].get("error", "")})
+            except Exception as exc:
+                er += 1
+                yield _sse({"type": "item", "phase": "remote_networks", "name": src["name"], "status": "error", "message": str(exc)})
     for i, net in enumerate(networks):
         name = net["name"]
         sid = net.get("id", "")
-        if sid in act_skip:
+        if sid in act_skip or sid in act_update:
             tid = act_map.get(sid) or existing.get(name)
             if tid:
                 id_map["remote_networks"][sid] = tid
-            sk += 1
-            yield _sse({"type": "item", "phase": "remote_networks", "name": name, "index": i+1, "total": len(networks), "status": "skipped", "reason": "Diff review"})
+            if sid not in act_update:
+                sk += 1
+                yield _sse({"type": "item", "phase": "remote_networks", "name": name, "index": i+1, "total": len(networks), "status": "skipped", "reason": "Diff review"})
             continue
         if sid in act_new:
             name = "CLI_" + name
@@ -1581,9 +1655,8 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
             yield _sse({"type": "item", "phase": "remote_networks", "name": name, "index": i+1, "total": len(networks), "status": "skipped", "reason": "Already exists"})
             continue
         try:
-            await _pace_write()
-            res = await asyncio.to_thread(client.execute, net_q.CREATE_NETWORK,
-                {"name": name, "location": "OTHER", "isactive": True})
+            res = await _exec(net_q.CREATE_NETWORK,
+                {"name": name, "location": net.get("location", "OTHER"), "isactive": True})
             nid = res["data"]["remoteNetworkCreate"]["entity"]["id"]
             id_map["remote_networks"][sid] = nid
             existing[name] = nid
@@ -1592,23 +1665,44 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
         except Exception as exc:
             er += 1
             yield _sse({"type": "item", "phase": "remote_networks", "name": name, "index": i+1, "total": len(networks), "status": "error", "message": str(exc)})
-    summary["remote_networks"] = {"created": cr, "skipped": sk, "errors": er}
+    summary["remote_networks"] = {"created": cr, "updated": up, "skipped": sk, "errors": er}
     yield _sse({"type": "phase", "phase": "remote_networks", "status": "done", **summary["remote_networks"]})
 
     # ── Phase 2: Connectors ───────────────────────────────────────────
     connectors = data.get("connectors", [])
     yield _sse({"type": "phase", "phase": "connectors", "label": "Connectors", "status": "started", "total": len(connectors)})
-    cr = sk = er = 0
-    act_skip, act_new, act_map = _phase_actions(data, "connectors")
+    cr = up = sk = er = 0
+    act_skip, act_new, act_update, act_delete, act_map = _phase_actions(data, "connectors")
+    src_by_id = _source_by_id(connectors)
+    for sid in act_delete:
+        delete_queue.append(("connectors", sid, act_map.get(sid, sid), ""))
+    for sid in act_update:
+        tid = act_map.get(sid)
+        src = src_by_id.get(sid)
+        if tid and src:
+            try:
+                res = await _exec(conn_q.UPDATE_CONNECTOR, {
+                    "id": tid, "name": src["name"],
+                    "hasStatusNotificationsEnabled": src.get("hasStatusNotificationsEnabled", False)})
+                if res["data"]["connectorUpdate"].get("ok"):
+                    id_map["connectors"][sid] = tid
+                    up += 1
+                    yield _sse({"type": "item", "phase": "connectors", "name": src["name"], "status": "updated"})
+                else:
+                    er += 1
+            except Exception as exc:
+                er += 1
+                yield _sse({"type": "item", "phase": "connectors", "name": src["name"], "status": "error", "message": str(exc)})
     for i, conn in enumerate(connectors):
         name = conn["name"]
         sid = conn.get("id", "")
-        if sid in act_skip:
+        if sid in act_skip or sid in act_update:
             tid = act_map.get(sid)
             if tid:
                 id_map["connectors"][sid] = tid
-            sk += 1
-            yield _sse({"type": "item", "phase": "connectors", "name": name, "index": i+1, "total": len(connectors), "status": "skipped", "reason": "Diff review"})
+            if sid not in act_update:
+                sk += 1
+                yield _sse({"type": "item", "phase": "connectors", "name": name, "index": i+1, "total": len(connectors), "status": "skipped", "reason": "Diff review"})
             continue
         if sid in act_new:
             name = "CLI_" + name
@@ -1619,8 +1713,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
             yield _sse({"type": "item", "phase": "connectors", "name": name, "index": i+1, "total": len(connectors), "status": "skipped", "reason": "Network not mapped"})
             continue
         try:
-            await _pace_write()
-            res = await asyncio.to_thread(client.execute, conn_q.CREATE_CONNECTOR,
+            res = await _exec(conn_q.CREATE_CONNECTOR,
                 {"connName": name, "remoteNetworkID": new_nid,
                  "statNotifications": conn.get("hasStatusNotificationsEnabled", False)})
             nid = res["data"]["connectorCreate"]["entity"]["id"]
@@ -1630,13 +1723,13 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
         except Exception as exc:
             er += 1
             yield _sse({"type": "item", "phase": "connectors", "name": name, "index": i+1, "total": len(connectors), "status": "error", "message": str(exc)})
-    summary["connectors"] = {"created": cr, "skipped": sk, "errors": er}
+    summary["connectors"] = {"created": cr, "updated": up, "skipped": sk, "errors": er}
     yield _sse({"type": "phase", "phase": "connectors", "status": "done", **summary["connectors"]})
 
     # ── Phase 3: Groups ───────────────────────────────────────────────
     groups = data.get("groups", [])
     yield _sse({"type": "phase", "phase": "groups", "label": "Groups", "status": "started", "total": len(groups)})
-    cr = sk = er = 0
+    cr = up = sk = er = 0
     try:
         existing_grps = {g["name"]: g["id"] for g in await asyncio.to_thread(
             _paginate, client, session, grp_q.LIST_GROUPS, "groups")}
@@ -1647,20 +1740,43 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
         if grp.get("type") in ("SYSTEM", "SYNCED") and grp["name"] in existing_grps:
             id_map["groups"][grp["id"]] = existing_grps[grp["name"]]
 
-    act_skip, act_new, act_map = _phase_actions(data, "groups")
+    act_skip, act_new, act_update, act_delete, act_map = _phase_actions(data, "groups")
+    src_by_id = _source_by_id(groups)
+    for sid in act_delete:
+        delete_queue.append(("groups", sid, act_map.get(sid, sid), ""))
+    for sid in act_update:
+        tid = act_map.get(sid)
+        src = src_by_id.get(sid)
+        if tid and src:
+            try:
+                vars_upd: dict[str, Any] = {"groupID": tid, "name": src["name"],
+                    "isActive": src.get("isActive", True)}
+                sp_id = _pol((src.get("securityPolicy") or {}).get("id"))
+                if sp_id:
+                    vars_upd["securityPolicyId"] = sp_id
+                res = await _exec(grp_q.UPDATE_GROUP, vars_upd)
+                if res["data"]["groupUpdate"].get("ok"):
+                    id_map["groups"][sid] = tid
+                    existing_grps[src["name"]] = tid
+                    up += 1
+                    yield _sse({"type": "item", "phase": "groups", "name": src["name"], "status": "updated"})
+                else:
+                    er += 1
+            except Exception as exc:
+                er += 1
+                yield _sse({"type": "item", "phase": "groups", "name": src["name"], "status": "error", "message": str(exc)})
     for i, grp in enumerate(groups):
         name, gtype = grp["name"], grp.get("type", "MANUAL")
         sid = grp.get("id", "")
         if gtype in ("SYSTEM", "SYNCED"):
-            sk += 1
-            yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "skipped", "reason": f"{gtype} group"})
             continue
-        if sid in act_skip:
+        if sid in act_skip or sid in act_update:
             tid = act_map.get(sid) or existing_grps.get(name)
             if tid:
                 id_map["groups"][sid] = tid
-            sk += 1
-            yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "skipped", "reason": "Diff review"})
+            if sid not in act_update:
+                sk += 1
+                yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "skipped", "reason": "Diff review"})
             continue
         if sid in act_new:
             name = "CLI_" + name
@@ -1670,8 +1786,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
             yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "skipped", "reason": "Already exists"})
             continue
         try:
-            await _pace_write()
-            res = await asyncio.to_thread(client.execute, grp_q.CREATE_GROUP, {"groupName": name})
+            res = await _exec(grp_q.CREATE_GROUP, {"groupName": name})
             cr_result = res["data"]["groupCreate"]
             if cr_result.get("ok"):
                 nid = cr_result["entity"]["id"]
@@ -1685,28 +1800,80 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
         except Exception as exc:
             er += 1
             yield _sse({"type": "item", "phase": "groups", "name": name, "index": i+1, "total": len(groups), "status": "error", "message": str(exc)})
-    summary["groups"] = {"created": cr, "skipped": sk, "errors": er}
+    summary["groups"] = {"created": cr, "updated": up, "skipped": sk, "errors": er}
     yield _sse({"type": "phase", "phase": "groups", "status": "done", **summary["groups"]})
 
     # ── Phase 4: Resources ────────────────────────────────────────────
     resources = data.get("resources", [])
     yield _sse({"type": "phase", "phase": "resources", "label": "Resources", "status": "started", "total": len(resources)})
-    cr = sk = er = 0
+    cr = up = sk = er = 0
     exported_group_ids = {g["id"] for g in groups}
 
-    act_skip, act_new, act_map = _phase_actions(data, "resources")
+    def _map_access_ids(r: dict) -> list[str]:
+        gids = []
+        for edge in (r.get("access") or {}).get("edges", []):
+            oid = (edge.get("node") or {}).get("id")
+            if oid:
+                mapped = id_map["groups"].get(oid) or id_map["service_accounts"].get(oid)
+                if mapped:
+                    gids.append(mapped)
+        return gids
+
+    act_skip, act_new, act_update, act_delete, act_map = _phase_actions(data, "resources")
+    src_by_id = _source_by_id(resources)
+    for sid in act_delete:
+        delete_queue.append(("resources", sid, act_map.get(sid, sid), ""))
     if not default_policy_id:
         yield _sse({"type": "phase", "phase": "resources", "status": "error", "message": "No security policies in target tenant"})
     else:
+        for sid in act_update:
+            tid = act_map.get(sid)
+            src = src_by_id.get(sid)
+            if tid and src:
+                try:
+                    pid = _pol((src.get("securityPolicy") or {}).get("id"))
+                    protocols = src.get("protocols") or {"allowIcmp": True, "tcp": {"policy": "ALLOW_ALL", "ports": []}, "udp": {"policy": "ALLOW_ALL", "ports": []}}
+                    upd_vars: dict[str, Any] = {
+                        "itemid": tid, "name": src["name"],
+                        "address": (src.get("address") or {}).get("value", src["name"]),
+                        "isVisible": src.get("isVisible", True),
+                        "protocols": protocols, "securityPolicyId": pid,
+                        "isActive": src.get("isActive", True),
+                    }
+                    if src.get("alias"):
+                        upd_vars["alias"] = src["alias"]
+                    if src.get("routingMode"):
+                        upd_vars["routingMode"] = src["routingMode"]
+                    if src.get("tags"):
+                        upd_vars["tags"] = src["tags"]
+                    if src.get("isBrowserShortcutEnabled") is not None:
+                        upd_vars["isBrowserShortcutEnabled"] = src["isBrowserShortcutEnabled"]
+                    res = await _exec(res_q.UPDATE_RESOURCE, upd_vars)
+                    if res["data"]["resourceUpdate"].get("ok"):
+                        id_map["resources"][sid] = tid
+                        gids = _map_access_ids(src)
+                        if gids:
+                            access = [{"principalId": g} for g in gids]
+                            await _exec(res_q.RESOURCE_ACCESS_SET, {"itemid": tid, "accessids": access})
+                        up += 1
+                        yield _sse({"type": "item", "phase": "resources", "name": src["name"], "status": "updated"})
+                    else:
+                        er += 1
+                        yield _sse({"type": "item", "phase": "resources", "name": src["name"], "status": "error", "message": res["data"]["resourceUpdate"].get("error", "")})
+                except Exception as exc:
+                    er += 1
+                    yield _sse({"type": "item", "phase": "resources", "name": src["name"], "status": "error", "message": str(exc)})
+
         for i, r in enumerate(resources):
             name = r["name"]
             sid = r.get("id", "")
-            if sid in act_skip:
+            if sid in act_skip or sid in act_update:
                 tid = act_map.get(sid)
                 if tid:
                     id_map["resources"][sid] = tid
-                sk += 1
-                yield _sse({"type": "item", "phase": "resources", "name": name, "index": i+1, "total": len(resources), "status": "skipped", "reason": "Diff review"})
+                if sid not in act_update:
+                    sk += 1
+                    yield _sse({"type": "item", "phase": "resources", "name": name, "index": i+1, "total": len(resources), "status": "skipped", "reason": "Diff review"})
                 continue
             if sid in act_new:
                 name = "CLI_" + name
@@ -1716,38 +1883,25 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
                 yield _sse({"type": "item", "phase": "resources", "name": name, "index": i+1, "total": len(resources), "status": "error", "message": "Network not mapped"})
                 continue
 
-            gids = []
-            for edge in (r.get("access") or {}).get("edges", []):
-                oid = (edge.get("node") or {}).get("id")
-                if oid and oid in exported_group_ids:
-                    mapped = id_map["groups"].get(oid)
-                    if mapped:
-                        gids.append(mapped)
-
+            gids = _map_access_ids(r)
             pid = _pol((r.get("securityPolicy") or {}).get("id"))
-            protocols = r.get("protocols") or {
-                "allowIcmp": True,
-                "tcp": {"policy": "ALLOW_ALL", "ports": []},
-                "udp": {"policy": "ALLOW_ALL", "ports": []},
-            }
+            protocols = r.get("protocols") or {"allowIcmp": True, "tcp": {"policy": "ALLOW_ALL", "ports": []}, "udp": {"policy": "ALLOW_ALL", "ports": []}}
 
             variables: dict[str, Any] = {
-                "name": name,
-                "address": (r.get("address") or {}).get("value", name),
-                "remoteNetworkId": new_nid,
-                "groupIds": gids or None,
-                "protocols": protocols,
-                "securityPolicyId": pid,
+                "name": name, "address": (r.get("address") or {}).get("value", name),
+                "remoteNetworkId": new_nid, "groupIds": gids or None,
+                "protocols": protocols, "securityPolicyId": pid,
                 "isVisible": r.get("isVisible", True),
             }
             if r.get("alias"):
                 variables["alias"] = r["alias"]
             if r.get("routingMode"):
                 variables["routingMode"] = r["routingMode"]
+            if r.get("tags"):
+                variables["tags"] = r["tags"]
 
             try:
-                await _pace_write()
-                res = await asyncio.to_thread(client.execute, res_q.CREATE_RESOURCE, variables)
+                res = await _exec(res_q.CREATE_RESOURCE, variables)
                 cr_result = res["data"]["resourceCreate"]
                 if cr_result.get("ok"):
                     id_map["resources"][r["id"]] = cr_result["entity"]["id"]
@@ -1760,23 +1914,45 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
                 er += 1
                 yield _sse({"type": "item", "phase": "resources", "name": name, "index": i+1, "total": len(resources), "status": "error", "message": str(exc)})
 
-    summary["resources"] = {"created": cr, "skipped": sk, "errors": er}
+    summary["resources"] = {"created": cr, "updated": up, "skipped": sk, "errors": er}
     yield _sse({"type": "phase", "phase": "resources", "status": "done", **summary["resources"]})
 
     # ── Phase 5: Service Accounts ─────────────────────────────────────
     accounts = data.get("service_accounts", [])
     yield _sse({"type": "phase", "phase": "service_accounts", "label": "Service Accounts", "status": "started", "total": len(accounts)})
-    cr = sk = er = 0
-    act_skip, act_new, act_map = _phase_actions(data, "service_accounts")
+    cr = up = sk = er = 0
+    act_skip, act_new, act_update, act_delete, act_map = _phase_actions(data, "service_accounts")
+    src_by_id = _source_by_id(accounts)
+    for sid in act_delete:
+        delete_queue.append(("service_accounts", sid, act_map.get(sid, sid), ""))
+    for sid in act_update:
+        tid = act_map.get(sid)
+        src = src_by_id.get(sid)
+        if tid and src:
+            rids = [id_map["resources"][e["node"]["id"]]
+                    for e in (src.get("resources") or {}).get("edges", [])
+                    if e["node"]["id"] in id_map["resources"]]
+            try:
+                res = await _exec(acc_q.UPDATE_ACCOUNT, {"id": tid, "name": src["name"], "resourceIds": rids})
+                if res["data"]["serviceAccountUpdate"].get("ok"):
+                    id_map["service_accounts"][sid] = tid
+                    up += 1
+                    yield _sse({"type": "item", "phase": "service_accounts", "name": src["name"], "status": "updated"})
+                else:
+                    er += 1
+            except Exception as exc:
+                er += 1
+                yield _sse({"type": "item", "phase": "service_accounts", "name": src["name"], "status": "error", "message": str(exc)})
     for i, acct in enumerate(accounts):
         name = acct["name"]
         sid = acct.get("id", "")
-        if sid in act_skip:
+        if sid in act_skip or sid in act_update:
             tid = act_map.get(sid)
             if tid:
                 id_map["service_accounts"][sid] = tid
-            sk += 1
-            yield _sse({"type": "item", "phase": "service_accounts", "name": name, "index": i+1, "total": len(accounts), "status": "skipped", "reason": "Diff review"})
+            if sid not in act_update:
+                sk += 1
+                yield _sse({"type": "item", "phase": "service_accounts", "name": name, "index": i+1, "total": len(accounts), "status": "skipped", "reason": "Diff review"})
             continue
         if sid in act_new:
             name = "CLI_" + name
@@ -1784,9 +1960,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
                 for e in (acct.get("resources") or {}).get("edges", [])
                 if e["node"]["id"] in id_map["resources"]]
         try:
-            await _pace_write()
-            res = await asyncio.to_thread(client.execute, acc_q.CREATE_ACCOUNT,
-                {"name": name, "resourceIds": rids or None})
+            res = await _exec(acc_q.CREATE_ACCOUNT, {"name": name, "resourceIds": rids})
             cr_result = res["data"]["serviceAccountCreate"]
             if cr_result.get("ok"):
                 id_map["service_accounts"][acct["id"]] = cr_result["entity"]["id"]
@@ -1798,30 +1972,50 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
         except Exception as exc:
             er += 1
             yield _sse({"type": "item", "phase": "service_accounts", "name": name, "index": i+1, "total": len(accounts), "status": "error", "message": str(exc)})
-    summary["service_accounts"] = {"created": cr, "skipped": sk, "errors": er}
+    summary["service_accounts"] = {"created": cr, "updated": up, "skipped": sk, "errors": er}
     yield _sse({"type": "phase", "phase": "service_accounts", "status": "done", **summary["service_accounts"]})
 
     # ── Phase 6: Users ────────────────────────────────────────────────
     users = data.get("users", [])
     yield _sse({"type": "phase", "phase": "users", "label": "Users", "status": "started", "total": len(users)})
-    cr = sk = er = 0
+    cr = up = sk = er = 0
     try:
         existing_users = {u["email"]: u["id"] for u in await asyncio.to_thread(
             _paginate, client, session, usr_q.LIST_USERS, "users")}
     except Exception:
         existing_users = {}
 
-    act_skip, _, act_map = _phase_actions(data, "users")
+    act_skip, _, act_update, act_delete, act_map = _phase_actions(data, "users")
+    src_by_id = _source_by_id(users)
+    for sid in act_delete:
+        delete_queue.append(("users", sid, act_map.get(sid, sid), ""))
+    for sid in act_update:
+        tid = act_map.get(sid)
+        src = src_by_id.get(sid)
+        if tid and src:
+            display = f"{src.get('firstName', '')} {src.get('lastName', '')}".strip() or src.get("email", "")
+            try:
+                await _exec(usr_q.UPDATE_USER_NAME, {
+                    "userID": tid, "firstName": src.get("firstName", ""), "lastName": src.get("lastName", "")})
+                if src.get("role"):
+                    await _exec(usr_q.UPDATE_USER_ROLE, {"itemid": tid, "userRole": src["role"]})
+                id_map["users"][sid] = tid
+                up += 1
+                yield _sse({"type": "item", "phase": "users", "name": display, "status": "updated"})
+            except Exception as exc:
+                er += 1
+                yield _sse({"type": "item", "phase": "users", "name": display, "status": "error", "message": str(exc)})
     for i, user in enumerate(users):
         email = user.get("email", "")
         display = f"{user.get('firstName', '')} {user.get('lastName', '')}".strip() or email
         sid = user.get("id", "")
-        if sid in act_skip:
+        if sid in act_skip or sid in act_update:
             tid = act_map.get(sid) or existing_users.get(email)
             if tid:
                 id_map["users"][sid] = tid
-            sk += 1
-            yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "skipped", "reason": "Diff review"})
+            if sid not in act_update:
+                sk += 1
+                yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "skipped", "reason": "Diff review"})
             continue
         if user.get("state") == "DISABLED":
             sk += 1
@@ -1833,12 +2027,10 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
             yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "skipped", "reason": "Already exists"})
             continue
         try:
-            await _pace_write()
-            res = await asyncio.to_thread(client.execute, usr_q.CREATE_USER, {
+            res = await _exec(usr_q.CREATE_USER, {
                 "email": email, "firstname": user.get("firstName", ""),
                 "lastname": user.get("lastName", ""),
-                "userRole": user.get("role", "MEMBER"),
-                "shouldsendinvite": False,
+                "userRole": user.get("role", "MEMBER"), "shouldsendinvite": False,
             })
             cr_result = res["data"]["userCreate"]
             if cr_result.get("ok"):
@@ -1851,7 +2043,7 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
         except Exception as exc:
             er += 1
             yield _sse({"type": "item", "phase": "users", "name": display, "index": i+1, "total": len(users), "status": "error", "message": str(exc)})
-    summary["users"] = {"created": cr, "skipped": sk, "errors": er}
+    summary["users"] = {"created": cr, "updated": up, "skipped": sk, "errors": er}
     yield _sse({"type": "phase", "phase": "users", "status": "done", **summary["users"]})
 
     # ── Phase 7: Group memberships ────────────────────────────────────
@@ -1869,15 +2061,300 @@ async def _import_gen(file_id: str, session: str) -> AsyncGenerator[str, None]:
         for start in range(0, len(uids), 200):
             batch = uids[start:start + 200]
             try:
-                await _pace_write()
-                await asyncio.to_thread(client.execute, grp_q.ADD_USERS_TO_GROUP,
-                    {"groupID": new_gid, "userIDS": batch})
+                await _exec(grp_q.ADD_USERS_TO_GROUP, {"groupID": new_gid, "userIDS": batch})
                 binds += len(batch)
             except Exception as exc:
                 bind_err += len(batch)
                 yield _sse({"type": "item", "phase": "memberships", "name": grp["name"], "status": "error", "message": str(exc)})
     summary["memberships"] = {"created": binds, "errors": bind_err}
     yield _sse({"type": "phase", "phase": "memberships", "status": "done", **summary["memberships"]})
+
+    # ── Phase 8: Webhooks ─────────────────────────────────────────────
+    webhooks = data.get("webhooks", [])
+    if webhooks:
+        yield _sse({"type": "phase", "phase": "webhooks", "label": "Webhooks", "status": "started", "total": len(webhooks)})
+        cr = up = sk = er = 0
+        try:
+            existing_wh = {w["name"]: w for w in await asyncio.to_thread(
+                _paginate, client, session, wh_q.LIST_WEBHOOKS, "webhooks")}
+        except Exception:
+            existing_wh = {}
+        act_skip, act_new, act_update, act_delete, act_map = _phase_actions(data, "webhooks")
+        src_by_id = _source_by_id(webhooks)
+        for sid in act_delete:
+            delete_queue.append(("webhooks", sid, act_map.get(sid, sid), ""))
+        for sid in act_update:
+            tid = act_map.get(sid)
+            src = src_by_id.get(sid)
+            if tid and src:
+                try:
+                    res = await _exec(wh_q.UPDATE_WEBHOOK, {"id": tid, "name": src["name"], "url": src.get("url", "")})
+                    if res["data"]["webhookUpdate"].get("ok"):
+                        id_map["webhooks"][sid] = tid
+                        up += 1
+                        yield _sse({"type": "item", "phase": "webhooks", "name": src["name"], "status": "updated"})
+                    else:
+                        er += 1
+                except Exception as exc:
+                    er += 1
+                    yield _sse({"type": "item", "phase": "webhooks", "name": src["name"], "status": "error", "message": str(exc)})
+        for i, wh in enumerate(webhooks):
+            name = wh["name"]
+            sid = wh.get("id", "")
+            if sid in act_skip or sid in act_update:
+                tid = act_map.get(sid) or (existing_wh.get(name) or {}).get("id")
+                if tid:
+                    id_map["webhooks"][sid] = tid
+                if sid not in act_update:
+                    sk += 1
+                continue
+            if sid in act_new:
+                name = "CLI_" + name
+            elif name in existing_wh:
+                id_map["webhooks"][sid] = existing_wh[name]["id"]
+                sk += 1
+                continue
+            try:
+                res = await _exec(wh_q.CREATE_WEBHOOK, {"name": name, "url": wh.get("url", "")})
+                nid = res["data"]["webhookCreate"]["entity"]["id"]
+                id_map["webhooks"][sid] = nid
+                cr += 1
+                yield _sse({"type": "item", "phase": "webhooks", "name": name, "index": i+1, "total": len(webhooks), "status": "created"})
+            except Exception as exc:
+                er += 1
+                yield _sse({"type": "item", "phase": "webhooks", "name": name, "index": i+1, "total": len(webhooks), "status": "error", "message": str(exc)})
+        summary["webhooks"] = {"created": cr, "updated": up, "skipped": sk, "errors": er}
+        yield _sse({"type": "phase", "phase": "webhooks", "status": "done", **summary["webhooks"]})
+
+    # ── Phase 9: DNS Security Profiles ────────────────────────────────
+    dns_profiles = data.get("dns_security", [])
+    if dns_profiles and isinstance(dns_profiles, list):
+        yield _sse({"type": "phase", "phase": "dns_security", "label": "DNS Security", "status": "started", "total": len(dns_profiles)})
+        cr = up = sk = er = 0
+        try:
+            list_result = await asyncio.to_thread(client.execute, dns_q.LIST_DNS_PROFILES, None)
+            target_dns = {p["name"]: p["id"] for p in list_result.get("data", {}).get("dnsFilteringProfiles", [])}
+        except Exception:
+            target_dns = {}
+        act_skip, act_new, act_update, act_delete, act_map = _phase_actions(data, "dns_security")
+        src_by_id = _source_by_id(dns_profiles)
+        for sid in act_delete:
+            delete_queue.append(("dns_security", sid, act_map.get(sid, sid), ""))
+        for sid in act_update:
+            tid = act_map.get(sid)
+            src = src_by_id.get(sid)
+            if tid and src:
+                try:
+                    upd: dict[str, Any] = {"id": tid}
+                    for field in ("name", "priority", "fallbackMethod", "allowedDomains", "deniedDomains",
+                                  "contentCategoryConfig", "securityCategoryConfig", "privacyCategoryConfig"):
+                        if field in src:
+                            upd[field] = src[field]
+                    grp_edges = (src.get("groups") or {}).get("edges", [])
+                    if grp_edges:
+                        upd["groups"] = [id_map["groups"].get(e["node"]["id"], e["node"]["id"]) for e in grp_edges]
+                    res = await _exec(dns_q.UPDATE_DNS_PROFILE_FULL, upd)
+                    if res["data"]["dnsFilteringProfileUpdate"].get("ok"):
+                        id_map["dns_security"][sid] = tid
+                        up += 1
+                        yield _sse({"type": "item", "phase": "dns_security", "name": src.get("name", ""), "status": "updated"})
+                    else:
+                        er += 1
+                except Exception as exc:
+                    er += 1
+                    yield _sse({"type": "item", "phase": "dns_security", "name": src.get("name", ""), "status": "error", "message": str(exc)})
+        for i, dp in enumerate(dns_profiles):
+            name = dp.get("name", "")
+            sid = dp.get("id", "")
+            if sid in act_skip or sid in act_update:
+                tid = act_map.get(sid) or target_dns.get(name)
+                if tid:
+                    id_map["dns_security"][sid] = tid
+                if sid not in act_update:
+                    sk += 1
+                continue
+            if name in target_dns:
+                id_map["dns_security"][sid] = target_dns[name]
+                sk += 1
+                continue
+            try:
+                res = await _exec(dns_q.CREATE_DNS_PROFILE, {"name": name})
+                if res["data"]["dnsFilteringProfileCreate"].get("ok"):
+                    nid = res["data"]["dnsFilteringProfileCreate"]["entity"]["id"]
+                    id_map["dns_security"][sid] = nid
+                    upd: dict[str, Any] = {"id": nid}
+                    for field in ("priority", "fallbackMethod", "allowedDomains", "deniedDomains",
+                                  "contentCategoryConfig", "securityCategoryConfig", "privacyCategoryConfig"):
+                        if field in dp:
+                            upd[field] = dp[field]
+                    grp_edges = (dp.get("groups") or {}).get("edges", [])
+                    if grp_edges:
+                        upd["groups"] = [id_map["groups"].get(e["node"]["id"], e["node"]["id"]) for e in grp_edges]
+                    if len(upd) > 1:
+                        await _exec(dns_q.UPDATE_DNS_PROFILE_FULL, upd)
+                    cr += 1
+                    yield _sse({"type": "item", "phase": "dns_security", "name": name, "index": i+1, "total": len(dns_profiles), "status": "created"})
+                else:
+                    er += 1
+            except Exception as exc:
+                er += 1
+                yield _sse({"type": "item", "phase": "dns_security", "name": name, "index": i+1, "total": len(dns_profiles), "status": "error", "message": str(exc)})
+        summary["dns_security"] = {"created": cr, "updated": up, "skipped": sk, "errors": er}
+        yield _sse({"type": "phase", "phase": "dns_security", "status": "done", **summary["dns_security"]})
+
+    # ── Phase 10: Gateways ────────────────────────────────────────────
+    gateways = data.get("gateways", [])
+    if gateways:
+        yield _sse({"type": "phase", "phase": "gateways", "label": "Gateways", "status": "started", "total": len(gateways)})
+        cr = up = sk = er = 0
+        try:
+            existing_gw = {g["address"]: g for g in await asyncio.to_thread(
+                _paginate, client, session, gw_q.LIST_GATEWAYS, "gateways")}
+        except Exception:
+            existing_gw = {}
+        try:
+            target_cas = await asyncio.to_thread(
+                _paginate, client, session, cas_q.LIST_CAS, "certificateAuthorities")
+            ca_by_name = {c.get("name"): c.get("id") for c in target_cas if c.get("name")}
+        except Exception:
+            ca_by_name = {}
+        source_cas = data.get("cas", [])
+        source_ca_name = {c.get("id"): c.get("name") for c in source_cas}
+
+        def _map_ca(ca_ref):
+            if not ca_ref or not ca_ref.get("id"):
+                return None
+            ca_name = ca_ref.get("name") or source_ca_name.get(ca_ref["id"])
+            return ca_by_name.get(ca_name) if ca_name else None
+
+        act_skip, act_new, act_update, act_delete, act_map = _phase_actions(data, "gateways")
+        src_by_id = _source_by_id(gateways)
+        for sid in act_delete:
+            delete_queue.append(("gateways", sid, act_map.get(sid, sid), ""))
+        for sid in act_update:
+            tid = act_map.get(sid)
+            src = src_by_id.get(sid)
+            if tid and src:
+                try:
+                    new_nid = id_map["remote_networks"].get((src.get("remoteNetwork") or {}).get("id"))
+                    upd_vars: dict[str, Any] = {"id": tid, "address": src.get("address", "")}
+                    if new_nid:
+                        upd_vars["remoteNetworkId"] = new_nid
+                    ssh_ca = _map_ca(src.get("sshCA"))
+                    if ssh_ca:
+                        upd_vars["sshCAId"] = ssh_ca
+                    x509_ca = _map_ca(src.get("x509CA"))
+                    if x509_ca:
+                        upd_vars["x509CAId"] = x509_ca
+                    res = await _exec(gw_q.UPDATE_GATEWAY, upd_vars)
+                    if res["data"]["gatewayUpdate"].get("ok"):
+                        id_map["gateways"][sid] = tid
+                        up += 1
+                        yield _sse({"type": "item", "phase": "gateways", "name": src.get("address", ""), "status": "updated"})
+                    else:
+                        er += 1
+                except Exception as exc:
+                    er += 1
+                    yield _sse({"type": "item", "phase": "gateways", "name": src.get("address", ""), "status": "error", "message": str(exc)})
+        for i, gw in enumerate(gateways):
+            address = gw.get("address", "")
+            sid = gw.get("id", "")
+            if sid in act_skip or sid in act_update:
+                tid = act_map.get(sid) or (existing_gw.get(address) or {}).get("id")
+                if tid:
+                    id_map["gateways"][sid] = tid
+                if sid not in act_update:
+                    sk += 1
+                continue
+            new_nid = id_map["remote_networks"].get((gw.get("remoteNetwork") or {}).get("id"))
+            if not new_nid:
+                sk += 1
+                yield _sse({"type": "item", "phase": "gateways", "name": address, "index": i+1, "total": len(gateways), "status": "skipped", "reason": "Network not mapped"})
+                continue
+            if address in existing_gw:
+                id_map["gateways"][sid] = existing_gw[address]["id"]
+                sk += 1
+                continue
+            try:
+                x509_ca = _map_ca(gw.get("x509CA"))
+                if not x509_ca:
+                    sk += 1
+                    yield _sse({"type": "item", "phase": "gateways", "name": address, "index": i+1, "total": len(gateways), "status": "skipped", "reason": "x509 CA not mapped"})
+                    continue
+                gw_vars: dict[str, Any] = {"address": address, "remoteNetworkId": new_nid, "x509CAId": x509_ca}
+                ssh_ca = _map_ca(gw.get("sshCA"))
+                if ssh_ca:
+                    gw_vars["sshCAId"] = ssh_ca
+                res = await _exec(gw_q.CREATE_GATEWAY, gw_vars)
+                if res["data"]["gatewayCreate"].get("ok"):
+                    nid = res["data"]["gatewayCreate"]["entity"]["id"]
+                    id_map["gateways"][sid] = nid
+                    cr += 1
+                    yield _sse({"type": "item", "phase": "gateways", "name": address, "index": i+1, "total": len(gateways), "status": "created"})
+                else:
+                    er += 1
+            except Exception as exc:
+                er += 1
+                yield _sse({"type": "item", "phase": "gateways", "name": address, "index": i+1, "total": len(gateways), "status": "error", "message": str(exc)})
+        summary["gateways"] = {"created": cr, "updated": up, "skipped": sk, "errors": er}
+        yield _sse({"type": "phase", "phase": "gateways", "status": "done", **summary["gateways"]})
+
+    # ── Phase 11: Serial Numbers ──────────────────────────────────────
+    serial_numbers = data.get("serial_numbers", [])
+    if serial_numbers:
+        yield _sse({"type": "phase", "phase": "serial_numbers", "label": "Serial Numbers", "status": "started"})
+        try:
+            existing_sn = {s.get("serialNumber") for s in await asyncio.to_thread(
+                _paginate, client, session, dev_q.LIST_SERIAL_NUMBERS, "serialNumbers")}
+        except Exception:
+            existing_sn = set()
+        source_sn = {s.get("serialNumber") for s in serial_numbers if s.get("serialNumber")}
+        to_add = list(source_sn - existing_sn)
+        sn_cr = sn_er = 0
+        if to_add:
+            for start in range(0, len(to_add), 50):
+                batch = to_add[start:start + 50]
+                try:
+                    await _exec(dev_q.ADD_SERIAL_NUMBERS, {"serialnums": batch})
+                    sn_cr += len(batch)
+                except Exception as exc:
+                    sn_er += len(batch)
+                    yield _sse({"type": "item", "phase": "serial_numbers", "name": f"batch {start//50+1}", "status": "error", "message": str(exc)})
+        summary["serial_numbers"] = {"created": sn_cr, "skipped": len(existing_sn & source_sn), "errors": sn_er}
+        yield _sse({"type": "phase", "phase": "serial_numbers", "status": "done", **summary["serial_numbers"]})
+
+    # ── Delete sweep (reverse dependency order) ───────────────────────
+    if delete_queue:
+        yield _sse({"type": "phase", "phase": "deletes", "label": "Deleting Removed Entities", "status": "started", "total": len(delete_queue)})
+        del_ok = del_er = 0
+        delete_mutations = {
+            "gateways": (gw_q.DELETE_GATEWAY, "gatewayDelete", "id"),
+            "dns_security": (dns_q.DELETE_DNS_PROFILE, "dnsFilteringProfileDelete", "id"),
+            "webhooks": (wh_q.DELETE_WEBHOOK, "webhookDelete", "id"),
+            "users": (usr_q.DELETE_USER, "userDelete", "itemid"),
+            "service_accounts": (acc_q.DELETE_ACCOUNT, "serviceAccountDelete", "id"),
+            "resources": (res_q.DELETE_RESOURCE, "resourceDelete", "id"),
+            "groups": (grp_q.DELETE_GROUP, "groupDelete", "groupId"),
+            "connectors": (conn_q.DELETE_CONNECTOR, "connectorDelete", "id"),
+            "remote_networks": (net_q.DELETE_NETWORK, "remoteNetworkDelete", "id"),
+        }
+        phase_order = ["gateways", "dns_security", "webhooks", "users", "service_accounts",
+                        "resources", "groups", "connectors", "remote_networks"]
+        ordered = sorted(delete_queue, key=lambda x: phase_order.index(x[0]) if x[0] in phase_order else 99)
+        for entity_key, _sid, target_id, _name in ordered:
+            mut_info = delete_mutations.get(entity_key)
+            if not mut_info or not target_id:
+                continue
+            query, _op, var_name = mut_info
+            try:
+                res = await _exec(query, {var_name: target_id})
+                del_ok += 1
+                yield _sse({"type": "item", "phase": "deletes", "name": f"{entity_key}: {target_id[:8]}...", "status": "deleted"})
+            except Exception as exc:
+                del_er += 1
+                yield _sse({"type": "item", "phase": "deletes", "name": f"{entity_key}: {target_id[:8]}...", "status": "error", "message": str(exc)})
+        summary["deletes"] = {"deleted": del_ok, "errors": del_er}
+        yield _sse({"type": "phase", "phase": "deletes", "status": "done", **summary["deletes"]})
 
     _uploads.pop(file_id, None)
     yield _sse({"type": "complete", "summary": summary})
@@ -2123,6 +2600,7 @@ main { max-width: 960px; margin: 0 auto; padding: var(--sp-5); }
 .diff-row.new { border-left: 3px solid var(--accent); }
 .diff-row.changed { border-left: 3px solid var(--warn); }
 .diff-row.unchanged { border-left: 3px solid var(--dim); opacity: .6; }
+.diff-row.removed { border-left: 3px solid var(--err); }
 .diff-fields { font-size: 11px; color: var(--dim); margin-top: 2px; }
 .diff-fields .old { color: var(--err); text-decoration: line-through; }
 .diff-fields .new-val { color: var(--accent); }
@@ -3939,12 +4417,18 @@ async function upFile(file) {
           + '<span style="color:var(--accent)">&#8635;</span> Comparing ' + esc(d.label) + '...</div>';
         document.getElementById('diff-status').textContent = 'Comparing ' + d.label + '...';
       }
+      if (d.type === 'entity_progress') {
+        const row = document.getElementById('diff-' + d.key);
+        if (row) row.innerHTML = '<span style="color:var(--accent)">&#8635;</span> Comparing ' + esc(d.label || d.key) + '... <span style="color:var(--dim);font-family:var(--mono);font-size:11px">' + d.current + '/' + d.total + '</span>';
+        document.getElementById('diff-status').textContent = 'Comparing ' + (d.label || d.key) + '... ' + d.current + '/' + d.total;
+      }
       if (d.type === 'entity_done') {
         const row = document.getElementById('diff-' + d.key);
         if (row) {
           const parts = [];
           if (d.new > 0) parts.push('<span style="color:var(--accent)">' + d.new + ' new</span>');
           if (d.changed > 0) parts.push('<span style="color:var(--warn)">' + d.changed + ' changed</span>');
+          if (d.removed > 0) parts.push('<span style="color:var(--err)">' + d.removed + ' removed</span>');
           parts.push('<span style="color:var(--dim)">' + d.unchanged + ' unchanged</span>');
           row.innerHTML = '<span style="color:var(--accent)">&#10003;</span> ' + esc(d.label) + ' — ' + parts.join(', ');
         }
@@ -3971,7 +4455,8 @@ function showDiffReview(dd) {
   h += '<div style="display:flex;gap:var(--sp-5);margin-bottom:var(--sp-4);font-family:var(--mono);font-size:12px">'
     + '<span style="color:var(--accent)">' + s.new + ' new</span>'
     + '<span style="color:var(--dim)">' + s.unchanged + ' unchanged</span>'
-    + '<span style="color:var(--warn)">' + s.changed + ' changed</span></div>';
+    + '<span style="color:var(--warn)">' + s.changed + ' changed</span>'
+    + (s.removed ? '<span style="color:var(--err)">' + s.removed + ' removed</span>' : '') + '</div>';
 
   for (const [key, ent] of Object.entries(dd.entities)) {
     h += '<div class="diff-section"><div class="diff-label">' + esc(ent.label) + '</div>';
@@ -3984,8 +4469,16 @@ function showDiffReview(dd) {
         h += '<span class="old">' + esc(String(df.target ?? '')) + '</span> &rarr; <span class="new-val">' + esc(String(df.source ?? '')) + '</span> (' + esc(df.field) + ') ';
       });
       h += '</div></div><div class="diff-action"><select data-key="' + key + '" data-sid="' + item.source_id + '">'
-        + '<option value="skip" selected>Skip</option><option value="add_as_new">Add as CLI_</option></select></div></div>';
+        + '<option value="skip" selected>Skip</option><option value="update">Update</option><option value="add_as_new">Add as CLI_</option></select></div></div>';
     });
+    if (ent.removed && ent.removed.length) {
+      ent.removed.forEach(item => {
+        h += '<div class="diff-row removed"><div><span>' + esc(item.match) + '</span>'
+          + '<span style="color:var(--err);font-size:11px;margin-left:var(--sp-2)">target only</span>'
+          + '</div><div class="diff-action"><select data-key="' + key + '" data-sid="' + item.target_id + '">'
+          + '<option value="skip" selected>Keep</option><option value="delete">Delete</option></select></div></div>';
+      });
+    }
     if (ent.unchanged.length) {
       h += '<div class="diff-row unchanged"><span>' + ent.unchanged.length + ' unchanged ' + esc(ent.label.toLowerCase()) + '</span></div>';
     }
@@ -3995,7 +4488,7 @@ function showDiffReview(dd) {
   document.getElementById('modal-acts').innerHTML = '';
   const cancel = document.createElement('button'); cancel.className = 'btn btn-s'; cancel.textContent = 'Cancel'; cancel.onclick = closeModal;
   document.getElementById('modal-acts').appendChild(cancel);
-  if (s.new + s.changed > 0) {
+  if (s.new + s.changed + (s.removed || 0) > 0) {
     const apply = document.createElement('button'); apply.className = 'btn btn-p'; apply.textContent = 'Apply Import'; apply.onclick = applyImport;
     document.getElementById('modal-acts').appendChild(apply);
   } else {
@@ -4037,7 +4530,8 @@ async function applyImport() {
         const hasErr = d.errors > 0;
         ic.className = 'eicon ' + (hasErr ? 'e' : 'd'); ic.innerHTML = hasErr ? '&#10007;' : '&#10003;';
         const parts = [];
-        if (d.created) parts.push(d.created + ' created'); if (d.skipped) parts.push(d.skipped + ' skipped');
+        if (d.created) parts.push(d.created + ' created'); if (d.updated) parts.push(d.updated + ' updated');
+        if (d.deleted) parts.push(d.deleted + ' deleted'); if (d.skipped) parts.push(d.skipped + ' skipped');
         if (d.errors) parts.push(d.errors + ' errors'); if (d.mapped !== undefined) parts.push(d.mapped + ' mapped');
         ct.textContent = parts.join(', ') || 'done'; ct.className = 'ecount ' + (hasErr ? 'e' : 'd');
         row.querySelector('.edetail').textContent = '';
@@ -4062,6 +4556,8 @@ function showImpDone(d) {
     const lbl = k.replace(/_/g, ' ');
     h += '<div class="sum-card"><div class="sl">' + esc(lbl) + '</div>';
     if (s.created) h += '<div class="sr"><span>Created</span><span class="vc">' + s.created + '</span></div>';
+    if (s.updated) h += '<div class="sr"><span>Updated</span><span style="color:var(--warn);font-weight:700">' + s.updated + '</span></div>';
+    if (s.deleted) h += '<div class="sr"><span>Deleted</span><span class="ve">' + s.deleted + '</span></div>';
     if (s.skipped) h += '<div class="sr"><span>Skipped</span><span class="vs">' + s.skipped + '</span></div>';
     if (s.errors) h += '<div class="sr"><span>Errors</span><span class="ve">' + s.errors + '</span></div>';
     if (s.mapped !== undefined) h += '<div class="sr"><span>Mapped</span><span class="vc">' + s.mapped + '</span></div>';
@@ -4071,7 +4567,7 @@ function showImpDone(d) {
     + '<li>Deploy <strong>Connector</strong> software and generate tokens</li>'
     + '<li>Recreate <strong>Service Account Keys</strong></li>'
     + '<li>Verify <strong>Security Policy</strong> assignments</li>'
-    + '<li>Network <strong>locations</strong> default to Other</li></ul></div>';
+    + '<li>Verify <strong>Deleted</strong> entities are not referenced by external systems</li></ul></div>';
   step.innerHTML = h;
   const acts = document.getElementById('modal-acts'); acts.innerHTML = '';
   const logBtn = document.createElement('button'); logBtn.className = 'btn btn-s'; logBtn.textContent = 'Audit Log';
