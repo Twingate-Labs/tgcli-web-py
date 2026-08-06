@@ -40,6 +40,7 @@ from tgcli.queries import networks as net_q
 from tgcli.queries import policies as pol_q
 from tgcli.queries import resources as res_q
 from tgcli.queries import users as usr_q
+from tgcli.queries import keys as key_q
 from tgcli.queries import webhooks as wh_q
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,7 @@ _ENTITY_OVERRIDES: dict[str, dict] = {
 _SKIP_MODULES = {"keys", "mappings", "dnssec"}
 
 # Sub-entity LIST constants to skip (they query nested edges, not top-level)
-_SKIP_CONSTANTS = {"LIST_GROUP_USERS", "LIST_GROUP_RESOURCES", "LIST_USER_RN_MAPPINGS"}
+_SKIP_CONSTANTS = {"LIST_GROUP_USERS", "LIST_GROUP_RESOURCES", "LIST_USER_RN_MAPPINGS", "LIST_ACCOUNT_KEYS"}
 
 
 def _auto_discover_entities() -> list[EntityDef]:
@@ -174,6 +175,12 @@ def _auto_discover_entities() -> list[EntityDef]:
         importable=True, import_order=8,
     ))
 
+    entries.append(EntityDef(
+        key="service_account_keys", label="Service Account Keys",
+        query=key_q.LIST_KEYS, data_key="serviceAccounts",
+        paginated=True, reason="Managed per service account",
+    ))
+
     entries.sort(key=lambda e: (not e.importable, e.import_order, e.label))
     return entries
 
@@ -192,6 +199,7 @@ BROWSE_HINTS: dict[str, list[str]] = {
     "networks": ["id", "name", "isActive", "connectors", "resources"],
     "accounts": ["id", "name", "keys", "resources"],
     "policies": ["id", "name", "policyType"],
+    "service_account_keys": ["id", "name", "serviceAccountName", "status", "createdAt", "expiresAt", "revokedAt"],
     "serial_numbers": ["id", "serialNumber", "matchedDevices"],
     "cas": ["id", "name", "fingerprint"],
     "gateways": ["id", "address", "remoteNetwork.name"],
@@ -490,6 +498,18 @@ async def browse_entity(entity_key: str, session: str = Query(...)):
     if entity.singleton:
         rows = [{k: v for k, v in raw[0].items() if k not in _SKIP_KEYS}] if raw else []
         columns = [{"key": k, "label": _camel_to_title(k)} for k in rows[0]] if rows else []
+    elif entity_key == "service_account_keys":
+        flat_keys = []
+        for sa in raw:
+            sa_name = sa.get("name", "")
+            sa_id = sa.get("id", "")
+            for edge in (sa.get("keys") or {}).get("edges", []):
+                key = edge.get("node") or {}
+                key["serviceAccountName"] = sa_name
+                key["serviceAccountId"] = sa_id
+                flat_keys.append(key)
+        rows = [_flatten_node(n) for n in flat_keys]
+        columns = _auto_columns(rows, entity_key)
     else:
         rows = [_flatten_node(n) for n in raw]
         columns = _auto_columns(rows, entity_key)
@@ -1525,6 +1545,17 @@ async def _fetch_all_gen(session: str, entity_filter: set = None) -> AsyncGenera
                 yield _sse(evt)
 
             nodes = await task
+            if entity.key == "service_account_keys":
+                flat_keys = []
+                for sa in nodes:
+                    sa_name = sa.get("name", "")
+                    sa_id = sa.get("id", "")
+                    for edge in (sa.get("keys") or {}).get("edges", []):
+                        key = edge.get("node") or {}
+                        key["serviceAccountName"] = sa_name
+                        key["serviceAccountId"] = sa_id
+                        flat_keys.append(key)
+                nodes = flat_keys
             rows = [_flatten_node(n) for n in nodes]
             columns = _auto_columns(rows, entity.key)
             completed += 1
@@ -1611,6 +1642,17 @@ async def _export_gen(session: str) -> AsyncGenerator[str, None]:
                 result = await asyncio.to_thread(client.execute, entity.query, None)
                 nodes = result.get("data", {}).get(entity.data_key, {})
 
+            if entity.key == "service_account_keys" and isinstance(nodes, list):
+                flat_keys = []
+                for sa in nodes:
+                    sa_name = sa.get("name", "")
+                    sa_id = sa.get("id", "")
+                    for edge in (sa.get("keys") or {}).get("edges", []):
+                        key = edge.get("node") or {}
+                        key["serviceAccountName"] = sa_name
+                        key["serviceAccountId"] = sa_id
+                        flat_keys.append(key)
+                nodes = flat_keys
             export_data[entity.key] = nodes
             count = len(nodes) if isinstance(nodes, list) else 1
             entity_status[entity.key] = {"count": count, "status": "ok"}
