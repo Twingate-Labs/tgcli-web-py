@@ -5,6 +5,9 @@ metadata:
   namespace: tgcli-web
   labels:
     app: tgcli-web
+  annotations:
+    twingate.com/resource: "true"
+    twingate.com/resource-alias: "twingate-web-cli.int"
 spec:
   type: ClusterIP
   selector:
