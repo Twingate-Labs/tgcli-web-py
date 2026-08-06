@@ -15,7 +15,7 @@ Web UI for the [Twingate CLI](https://github.com/Twingate-Labs/Twingate-CLI). Br
 docker run -p 8080:8080 \
   -e TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx \
   -e TWINGATE_TENANT=acme \
-  ghcr.io/twingate-solutions/tgcli-web
+  ghcr.io/twingate-labs/tgcli-web
 ```
 
 Open [http://localhost:8080](http://localhost:8080) — you're already logged in and ready to browse.
@@ -59,12 +59,43 @@ volumes:
 
 > **Tip:** Sessions persist across restarts via the `tgcli-data` volume. To start fresh, run `docker compose down -v`.
 
+#### Kubernetes
+
+Create the namespace and secret with your credentials:
+
+```bash
+kubectl create namespace tgcli-web
+kubectl -n tgcli-web create secret generic tgcli-web-secret \
+  --from-literal=TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx \
+  --from-literal=TWINGATE_TENANT=acme
+```
+
+Apply the manifests:
+
+```bash
+kubectl apply -k k8s/
+```
+
+Access the UI via port-forward:
+
+```bash
+kubectl -n tgcli-web port-forward svc/tgcli-web 8080:80
+```
+
+Open [http://localhost:8080](http://localhost:8080).
+
+To update after a new image is pushed:
+
+```bash
+kubectl -n tgcli-web rollout restart deployment/tgcli-web
+```
+
 ---
 
 ### Option 2: pip install (requires Python 3.9+)
 
 ```bash
-pip install git+https://github.com/Twingate-Solutions/tgcli-web-py.git
+pip install git+https://github.com/Twingate-Labs/tgcli-web-py.git
 ```
 
 This automatically installs the Twingate CLI as a dependency — no separate install needed.
@@ -95,7 +126,7 @@ From the web UI: **Settings → Check for Updates → Update Now → Restart Ser
 Or from the terminal:
 
 ```bash
-pip install --upgrade git+https://github.com/Twingate-Solutions/tgcli-web-py.git
+pip install --upgrade git+https://github.com/Twingate-Labs/tgcli-web-py.git
 ```
 
 ---

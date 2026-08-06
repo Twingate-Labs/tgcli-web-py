@@ -404,6 +404,11 @@ async def index():
     return HTMLResponse(HTML_CONTENT)
 
 
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
+
+
 @app.get("/api/capabilities")
 async def capabilities():
     exportable, importable, reference, browsable = [], [], [], []

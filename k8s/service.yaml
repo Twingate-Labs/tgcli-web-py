@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: tgcli-web
+  namespace: tgcli-web
+  labels:
+    app: tgcli-web
+spec:
+  type: ClusterIP
+  selector:
+    app: tgcli-web
+  ports:
+    - port: 80
+      targetPort: 8080
+      protocol: TCP

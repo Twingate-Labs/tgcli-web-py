@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tgcli-web
+  namespace: tgcli-web
+  labels:
+    app: tgcli-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tgcli-web
+  template:
+    metadata:
+      labels:
+        app: tgcli-web
+    spec:
+      containers:
+        - name: tgcli-web
+          image: ghcr.io/twingate-labs/tgcli-web:latest
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: tgcli-web-secret
+          env:
+            - name: TWINGATE_HOSTNAME
+              value: "twingate.com"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
