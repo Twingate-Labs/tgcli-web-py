@@ -175,13 +175,15 @@ def _auto_discover_entities() -> list[EntityDef]:
         importable=True, import_order=8,
     ))
 
-    entries.append(EntityDef(
+    entries.sort(key=lambda e: (not e.importable, e.import_order, e.label))
+
+    # Insert Service Account Keys right after Service Accounts
+    sa_idx = next((i for i, e in enumerate(entries) if e.key == "accounts"), len(entries))
+    entries.insert(sa_idx + 1, EntityDef(
         key="service_account_keys", label="Service Account Keys",
         query=key_q.LIST_KEYS, data_key="serviceAccounts",
         paginated=True, reason="Managed per service account",
     ))
-
-    entries.sort(key=lambda e: (not e.importable, e.import_order, e.label))
     return entries
 
 
@@ -597,6 +599,18 @@ async def _browse_stream(
 
     if not all_nodes and not task.exception():
         pass
+
+    if entity.key == "service_account_keys":
+        flat_keys = []
+        for sa in all_nodes:
+            sa_name = sa.get("name", "")
+            sa_id = sa.get("id", "")
+            for edge in (sa.get("keys") or {}).get("edges", []):
+                key = edge.get("node") or {}
+                key["serviceAccountName"] = sa_name
+                key["serviceAccountId"] = sa_id
+                flat_keys.append(key)
+        all_nodes = flat_keys
 
     rows = [_flatten_node(n) for n in all_nodes]
     columns = _auto_columns(rows, entity.key)

@@ -132,8 +132,9 @@ pip install --upgrade git+https://github.com/Twingate-Solutions/tgcli-web-py.git
 | Groups | ✓ | ✓ | ✓ |
 | Resources | ✓ | ✓ | ✓ |
 | Service Accounts | ✓ | ✓ | ✓ |
+| Service Account Keys | ✓ | ✓ | — |
 | Users | ✓ | ✓ | ✓ |
-| Certificate Authorities | ✓ | ✓ | ✓ |
+| Certificate Authorities | ✓ | ✓ | — |
 | Gateways | ✓ | ✓ | ✓ |
 | Webhooks | ✓ | ✓ | ✓ |
 | DNS Security | ✓ | ✓ | — |
