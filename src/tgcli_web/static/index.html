@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Twingate web console</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>Twingate web console</h1>
+    <span id="versions" class="muted"></span>
+    <button id="logout" type="button" class="quiet" hidden>Log out</button>
+  </header>
+  <p class="banner">Community tool, provided as-is with no support or warranty. It can change a live tenant. Read the preview before you apply anything.</p>
+  <p id="error" class="error" role="alert" hidden></p>
+
+  <main>
+    <section id="login" hidden>
+      <h2>Log in</h2>
+      <p>Paste the login token shown where the console was started.</p>
+      <form id="login-form">
+        <label>Login token <input id="token" type="password" autocomplete="off" required></label>
+        <button type="submit">Log in</button>
+      </form>
+    </section>
+
+    <div id="app" hidden>
+      <section>
+        <h2>Tenants</h2>
+        <ul id="connections"></ul>
+        <form id="connect-form">
+          <label>Tenant name <input id="tenant" placeholder="acme" autocomplete="off" required></label>
+          <label>API key <input id="api-key" type="password" autocomplete="off" required></label>
+          <button type="submit">Connect</button>
+        </form>
+        <p class="muted">The key is kept in memory until the console stops. A read-only key is enough to browse, back up and preview.</p>
+      </section>
+
+      <section id="work" hidden>
+        <label class="inline">Working on <select id="current"></select></label>
+        <nav>
+          <button type="button" data-tab="browse">Browse</button>
+          <button type="button" data-tab="backup">Back up</button>
+          <button type="button" data-tab="restore">Restore</button>
+          <button type="button" data-tab="import">Import</button>
+        </nav>
+
+        <div data-panel="browse">
+          <div class="row">
+            <label class="inline">Show <select id="entity"></select></label>
+            <button type="button" id="browse">Load</button>
+            <input id="search" type="search" placeholder="Filter these rows" aria-label="Filter these rows">
+          </div>
+          <p id="browse-count" class="muted"></p>
+          <div class="scroll"><table id="browse-table"></table></div>
+        </div>
+
+        <div data-panel="backup" hidden>
+          <p>Saves your groups, users, resources, devices, policies and more. It changes nothing. Keep the file private: it holds user emails and device details.</p>
+          <button type="button" id="backup">Create a backup</button>
+          <div id="backup-result"></div>
+        </div>
+
+        <div data-panel="restore" hidden>
+          <p>Puts <strong>this</strong> tenant back the way one of its own backups had it. Nothing is deleted. You see a preview first.</p>
+          <form data-preview="restore">
+            <label>Backup (.zip) <input type="file" accept=".zip" required></label>
+            <button type="submit">Preview restore</button>
+          </form>
+        </div>
+
+        <div data-panel="import" hidden>
+          <p>Copies a backup of <strong>another</strong> tenant (or CSV/JSON files) into this one. It adds what is missing and removes nothing. You see a preview first.</p>
+          <form data-preview="import">
+            <label>Backup or files (.zip) <input type="file" accept=".zip" required></label>
+            <button type="submit">Preview import</button>
+          </form>
+        </div>
+
+        <p id="progress" class="muted" aria-live="polite" hidden></p>
+        <div id="plan"></div>
+      </section>
+    </div>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

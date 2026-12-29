@@ -15,6 +15,13 @@ spec:
       labels:
         app: tgcli-web
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      volumes:
+        - name: data
+          emptyDir: {}
       containers:
         - name: tgcli-web
           image: ghcr.io/twingate-labs/tgcli-web:latest
@@ -25,8 +32,15 @@ spec:
             - secretRef:
                 name: tgcli-web-secret
           env:
-            - name: TWINGATE_HOSTNAME
-              value: "twingate.com"
+            - name: TGCLI_WEB_ALLOWED_HOSTS
+              value: "twingate-web-cli.int"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           livenessProbe:
             httpGet:
               path: /healthz

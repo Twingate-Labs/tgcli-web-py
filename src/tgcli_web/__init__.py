@@ -1,3 +1,3 @@
-"""tgcli-web-py — Web UI for the Twingate CLI."""
+"""tgcli-web: a small local web console for the Twingate CLI."""
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
