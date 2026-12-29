@@ -1,196 +1,115 @@
-# tgcli-web-py
+# Twingate web console (`tgcli-web-py`)
 
-Web UI for the [Twingate CLI](https://github.com/Twingate-Labs/Twingate-CLI). Browse, export, and import Twingate tenant configurations through a local web interface.
+A small web page, run on your own machine, for the [Twingate CLI](https://github.com/Twingate-Labs/Twingate-CLI):
+browse a tenant, back it up, restore it, and copy one tenant into another.
 
----
+> ⚠️ **Community tool: provided as-is, with no support or warranty.** This is not a supported Twingate
+> product and is not official Twingate documentation. It can change things in a live tenant. Read the
+> preview before you apply it, use a read-only API key unless you need to change something, and try it
+> on a non-production tenant first.
 
-## Quick Start
+## What it does
 
-### Option 1: Docker (recommended — no setup required)
+| Tab | What happens | Changes the tenant? |
+|---|---|---|
+| **Browse** | Lists one type of object at a time, with a filter box | No |
+| **Back up** | The same backup as `tgcli backup`, downloaded as a .zip | No |
+| **Restore** | Puts a tenant back the way its own backup had it | Only after you confirm a preview |
+| **Import** | Copies another tenant's backup (or CSV/JSON files) into this one | Only after you confirm a preview |
 
-**Prerequisites:** [Docker](https://docs.docker.com/get-docker/) installed and running.
+The console has no logic of its own for any of this: it calls the CLI's code. So the rules are the CLI's
+rules (see the CLI README for `backup`, `restore` and `import`), with these limits:
+
+- Restore and import **never delete or remove** anything (the CLI's `--prune` and `--sync` are not offered).
+- Restore does not change device trust or user roles (the CLI's `--include` is not offered).
+- Before a restore changes anything, it saves a snapshot of the tenant, which you can download.
+- What you confirm is what is applied. If the tenant changed after the preview, nothing is changed and you
+  preview again.
+- Certificate authorities are not created on import (the CLI's `--ca-files` is not offered).
+
+To edit single objects, use the Admin Console or the CLI.
+
+## Run it
+
+### Docker
 
 ```bash
-# Pull and run (replace with your API key and tenant name)
-docker run -p 8080:8080 \
-  -e TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx \
-  -e TWINGATE_TENANT=acme \
+export TWINGATE_TENANT=acme          # for acme.twingate.com
+read -rs TWINGATE_API_KEY && export TWINGATE_API_KEY   # paste the key; it is not shown or saved in history
+
+docker run --rm -p 127.0.0.1:8080:8080 \
+  -e TWINGATE_TENANT -e TWINGATE_API_KEY \
+  -v tgcli-web-data:/data \
   ghcr.io/twingate-labs/tgcli-web
 ```
 
-Open [http://localhost:8080](http://localhost:8080) — you're already logged in and ready to browse.
+The console prints a link like `http://localhost:8080/#token=...`. Open it.
 
-Your **tenant name** is the subdomain of your Twingate URL (e.g., for `acme.twingate.com`, use `acme`).
+Keep `127.0.0.1:` in `-p`. Without it, other machines on your network can reach the console.
 
-#### Docker Compose
+Or with Compose, after exporting the same two variables: `docker compose up`.
 
-Create a `.env` file with your credentials:
-
-```bash
-TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx
-TWINGATE_TENANT=acme
-```
-
-Then run:
+### pip (Python 3.10 or later)
 
 ```bash
-docker compose up -d
+pip install git+https://github.com/Twingate-Labs/tgcli-web-py.git
+tgcli-web serve
 ```
 
-This uses the included `docker-compose.yml` which handles port mapping, env vars, and persistent storage automatically.
+Open the link it prints, then enter your tenant name and API key.
 
-```yaml
-# docker-compose.yml (included in repo)
-services:
-  tgcli-web:
-    build: .
-    ports:
-      - "8080:8080"
-    environment:
-      - TWINGATE_API_KEY=${TWINGATE_API_KEY}
-      - TWINGATE_TENANT=${TWINGATE_TENANT}
-      - TWINGATE_HOSTNAME=${TWINGATE_HOSTNAME:-twingate.com}
-    volumes:
-      - tgcli-data:/root/.local/share/python_keyring
+## Security
 
-volumes:
-  tgcli-data:
-```
+- The console holds API keys **in memory only**. Restarting it forgets them.
+- Every request needs the login token, which is new at each start unless you set `TGCLI_WEB_TOKEN`
+  (16 characters or more). Anyone with that token can use the connected tenants.
+- It listens on `127.0.0.1` and only answers to the host names `localhost`, `127.0.0.1` and `::1`.
+- It speaks plain HTTP. Do not expose it to a network unless something else encrypts the traffic
+  (Twingate does, for example).
+- Backups and snapshots hold user emails and device details. They stay in the data folder
+  (`~/.tgcli-web`, or `/data` in Docker) until you delete them.
 
-> **Tip:** Sessions persist across restarts via the `tgcli-data` volume. To start fresh, run `docker compose down -v`.
+## Settings
 
-#### Kubernetes
+| Variable | Default | What it does |
+|---|---|---|
+| `TWINGATE_TENANT`, `TWINGATE_API_KEY` | | Connect to this tenant at startup |
+| `TGCLI_WEB_TOKEN` | random | The login token |
+| `TGCLI_WEB_DATA` | `~/.tgcli-web` | Where backups and snapshots are kept |
+| `TGCLI_WEB_ALLOWED_HOSTS` | | Extra host names the console may be reached by, comma separated |
+| `TWINGATE_HOSTNAME` | `twingate.com` | Only for Twingate's own staging environments |
 
-Create the namespace and secret with your credentials:
+## Kubernetes
 
 ```bash
 kubectl create namespace tgcli-web
 kubectl -n tgcli-web create secret generic tgcli-web-secret \
-  --from-literal=TWINGATE_API_KEY=tgp_xxxxxxxxxxxxxxxxxxxx \
-  --from-literal=TWINGATE_TENANT=acme
-```
-
-Apply the manifests:
-
-```bash
+  --from-literal=TWINGATE_TENANT=acme \
+  --from-literal=TWINGATE_API_KEY="$TWINGATE_API_KEY" \
+  --from-literal=TGCLI_WEB_TOKEN="$(openssl rand -hex 24)"
 kubectl apply -k k8s/
-```
-
-Access the UI via port-forward:
-
-```bash
 kubectl -n tgcli-web port-forward svc/tgcli-web 8080:80
 ```
 
-Open [http://localhost:8080](http://localhost:8080).
+The Service is annotated for the Twingate Kubernetes Operator with the alias `twingate-web-cli.int`, which the
+Deployment allows as a host name. Give that Resource to as few people as possible. The data folder in these
+manifests is temporary: download backups and snapshots before the pod restarts.
 
-To update after a new image is pushed:
+## Coming from version 0.1
 
-```bash
-kubectl -n tgcli-web rollout restart deployment/tgcli-web
-```
+Version 0.2 is a rewrite. It no longer edits single objects, offers webhooks, updates itself, or saves
+sessions in a keychain, and it does not read the old export .zip files: make a new backup.
 
----
-
-### Option 2: pip install (requires Python 3.9+)
-
-```bash
-pip install git+https://github.com/Twingate-Labs/tgcli-web-py.git
-```
-
-This automatically installs the Twingate CLI as a dependency — no separate install needed.
+## Development
 
 ```bash
-tgcli-web serve
+python3 -m venv .venv && .venv/bin/pip install -e '.[test]'
+.venv/bin/python -m pytest
 ```
 
-Open [http://localhost:8080](http://localhost:8080), enter your tenant name and API key, and start browsing.
+The CLI is pinned to a release in `pyproject.toml`. To move to a newer one, change the tag and run the tests:
+`tests/test_security.py` checks the one place that relies on the CLI's internals (`DirectClient`).
 
-> **Custom port/host:**
-> ```bash
-> tgcli-web serve --port 3000 --host 0.0.0.0
-> ```
+## License
 
-> **Linux headless / CI environments** may need a keyring backend:
-> ```bash
-> pip install keyrings.alt
-> export PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring
-> ```
-
----
-
-## Updating
-
-From the web UI: **Settings → Check for Updates → Update Now → Restart Server**
-
-Or from the terminal:
-
-```bash
-pip install --upgrade git+https://github.com/Twingate-Labs/tgcli-web-py.git
-```
-
----
-
-## Environment Variables
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `TWINGATE_API_KEY` | No | — | API key. If set with `TWINGATE_TENANT`, auto-creates a session on startup. |
-| `TWINGATE_TENANT` | No | — | Tenant subdomain (e.g., `acme` for `acme.twingate.com`). |
-| `TWINGATE_HOSTNAME` | No | `twingate.com` | Custom hostname for staging or dev environments. |
-
----
-
-## Features
-
-- **Browse** — view all entity types in auto-generated data grids with search, filter, and column sorting
-- **Fetch All** — bulk-fetch all entities with parallel requests, progress tracking, and 429 rate limit handling
-- **Export** — full tenant export to ZIP with entity selection and cache awareness
-- **Import** — upload a ZIP, diff review against target tenant, selective import with conflict resolution
-- **Health Dashboard** — tenant overview with 7 categories (Network, Team, Devices, Policies, PAM, Access, Internet Security)
-- **Performance** — concurrent offset-based pagination (4x faster than sequential), configurable reads/min and max concurrent
-- **Sessions** — save and switch between multiple Twingate tenants
-- **Self-updating** — check for updates and restart from the Settings panel
-- **Three themes** — dark, light, and accessible (WCAG AAA)
-- **Auto-discovery** — new entity types added to the CLI automatically appear in the web UI
-
-## Supported Entities
-
-| Entity | Browse | Export | Import |
-|---|---|---|---|
-| Remote Networks | ✓ | ✓ | ✓ |
-| Connectors | ✓ | ✓ | ✓ |
-| Groups | ✓ | ✓ | ✓ |
-| Resources | ✓ | ✓ | ✓ |
-| Service Accounts | ✓ | ✓ | ✓ |
-| Service Account Keys | ✓ | ✓ | — |
-| Users | ✓ | ✓ | ✓ |
-| Certificate Authorities | ✓ | ✓ | — |
-| Gateways | ✓ | ✓ | ✓ |
-| Webhooks | ✓ | ✓ | ✓ |
-| DNS Security | ✓ | ✓ | — |
-| Access Requests | ✓ | ✓ | — |
-| Devices | ✓ | ✓ | — |
-| Security Policies | ✓ | ✓ | — |
-| Serial Numbers | ✓ | ✓ | — |
-
-## Requirements
-
-- **Docker** (recommended) — or Python 3.9+ for pip install
-- A Twingate API key ([generate one](https://docs.twingate.com/docs/api-overview))
-
-## Architecture
-
-```
-tgcli (upstream CLI)         tgcli-web-py (this repo)
-├── client/                  ├── app.py      ← FastAPI + embedded HTML/CSS/JS
-│   ├── client.py  ←──────────── TwingateClient (parallel fetch, 429 retry)
-│   ├── session.py ←──────────── SessionManager (keychain storage)
-│   └── exceptions.py       ├── cli.py      ← Typer CLI (tgcli-web serve)
-├── queries/                 └── __init__.py
-│   ├── resources.py ←────────── LIST_*, CREATE_*, HEALTH_* constants
-│   ├── users.py
-│   └── ... (16 modules)
-```
-
-The web UI imports directly from the CLI's Python modules. It does not shell out to the CLI binary. All API logic — queries, pagination, rate limiting, retry — lives in the CLI.
+Apache 2.0. See [LICENSE](LICENSE).

@@ -11,7 +11,11 @@ env:
   IMAGE_NAME: twingate-labs/tgcli-web
 
 jobs:
+  test:
+    uses: ./.github/workflows/tests.yml
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: write

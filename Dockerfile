@@ -1,22 +1,15 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
+COPY pyproject.toml README.md LICENSE COPYRIGHT ./
+COPY src ./src
+RUN pip install --no-cache-dir . \
+    && useradd --create-home --uid 10001 app \
+    && mkdir /data && chown app /data
 
-# Install git (needed for pip install from GitHub)
-RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
-
-# Install keyrings.alt for file-based keyring in containers
-RUN pip install --no-cache-dir keyrings.alt
-
-COPY . /app
-
-ARG CLI_BRANCH=main
-RUN pip install --no-cache-dir "tgcli @ git+https://github.com/Twingate-Labs/Twingate-CLI.git@${CLI_BRANCH}"
-RUN pip install --no-cache-dir .
-
-# Use file-based keyring (no system keychain in Docker)
-ENV PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring
-
+USER app
+ENV TGCLI_WEB_DATA=/data PYTHONUNBUFFERED=1
+VOLUME /data
 EXPOSE 8080
-
+# 0.0.0.0 is inside the container. Publish the port to 127.0.0.1 only (see the README).
 CMD ["tgcli-web", "serve", "--host", "0.0.0.0", "--port", "8080"]
