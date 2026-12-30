@@ -229,7 +229,7 @@ function drawPlan(result, applied) {
     return;
   }
   if (!result.writes) {
-    box.append(el("p", "There is nothing to change."));
+    box.append(el("p", "There is nothing to change: the tenant already has everything in this file, so there is no Apply button."));
     return;
   }
   const slow = result.minutes ? ` The API limits writes, so this takes about ${result.minutes} minute(s). Leave the console running.` : "";

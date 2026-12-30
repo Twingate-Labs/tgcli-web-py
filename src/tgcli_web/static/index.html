@@ -47,6 +47,7 @@
         </nav>
 
         <div data-panel="browse">
+          <p class="muted">View only. To change one object, use the Admin Console.</p>
           <div class="row">
             <label class="inline">Show <select id="entity"></select></label>
             <button type="button" id="browse">Load</button>
@@ -63,7 +64,7 @@
         </div>
 
         <div data-panel="restore" hidden>
-          <p>Puts <strong>this</strong> tenant back the way one of its own backups had it. Nothing is deleted. You see a preview first.</p>
+          <p>Puts <strong>this</strong> tenant back the way one of its own backups had it. Nothing is deleted. You see a preview first. If it finds something to change, a box to confirm and an <strong>Apply</strong> button appear under it.</p>
           <form data-preview="restore">
             <label>Backup (.zip) <input type="file" accept=".zip" required></label>
             <button type="submit">Preview restore</button>
@@ -71,7 +72,7 @@
         </div>
 
         <div data-panel="import" hidden>
-          <p>Copies a backup of <strong>another</strong> tenant (or CSV/JSON files) into this one. It adds what is missing and removes nothing. You see a preview first.</p>
+          <p>Copies a backup of <strong>another</strong> tenant (or CSV/JSON files) into this one. It adds what is missing and removes nothing. You see a preview first. If it finds something to change, a box to confirm and an <strong>Apply</strong> button appear under it.</p>
           <form data-preview="import">
             <label>Backup or files (.zip) <input type="file" accept=".zip" required></label>
             <button type="submit">Preview import</button>
