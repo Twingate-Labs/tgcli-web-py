@@ -23,8 +23,8 @@ rules (see the CLI README for `backup`, `restore` and `import`), with these limi
 - Restore and import **never delete or remove** anything (the CLI's `--prune` and `--sync` are not offered).
 - Restore does not change device trust or user roles (the CLI's `--include` is not offered).
 - Before a restore changes anything, it saves a snapshot of the tenant, which you can download.
-- What you confirm is what is applied. If the tenant changed after the preview, nothing is changed and you
-  preview again.
+- What you confirm is what is applied. The plan is worked out again when you apply it: if the tenant has
+  changed so that different things would be written, nothing is changed and you preview again.
 - Certificate authorities are not created on import (the CLI's `--ca-files` is not offered).
 
 To edit single objects, use the Admin Console or the CLI.
