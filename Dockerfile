@@ -3,7 +3,8 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE COPYRIGHT ./
 COPY src ./src
-RUN pip install --no-cache-dir . \
+# A longer timeout than pip's 15 seconds, so one stalled download does not fail the build.
+RUN pip install --no-cache-dir --default-timeout=120 --retries=10 . \
     && useradd --create-home --uid 10001 app \
     && mkdir /data && chown app /data
 
